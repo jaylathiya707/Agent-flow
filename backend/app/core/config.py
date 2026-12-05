@@ -1,0 +1,175 @@
+"""Application settings loaded from environment variables and root .env."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Any
+
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import (
+    BaseSettings,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+# Authoritative project root `.env` path regardless of working directory.
+REPO_ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+
+_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "<username>",
+    "<password>",
+    "<database>",
+    "<host>",
+    "<port>",
+)
+
+
+def _contains_placeholder(value: str) -> bool:
+    """Return True if a configuration value still contains template placeholders."""
+    lowered = value.lower()
+    return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
+
+
+def _normalize_authority_at_signs(url: str) -> str:
+    """Percent-encode unencoded `@` characters inside the password part of a DB URL.
+
+    If a password contains a literal `@`, standard URL parsers split at the first
+    `@` and misread the remainder as the hostname. Splitting the authority on the
+    final `@` preserves the real hostname and safely encodes `@` as `%40`.
+    """
+    if "://" not in url:
+        return url
+
+    scheme, rest = url.split("://", 1)
+    sep_index = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < sep_index:
+            sep_index = idx
+
+    authority = rest[:sep_index]
+    suffix = rest[sep_index:]
+
+    if authority.count("@") <= 1:
+        return url
+
+    userinfo, host_port = authority.rsplit("@", 1)
+    if ":" in userinfo:
+        username, password = userinfo.split(":", 1)
+        userinfo = f"{username}:{password.replace('@', '%40')}"
+    else:
+        userinfo = userinfo.replace("@", "%40")
+
+    return f"{scheme}://{userinfo}@{host_port}{suffix}"
+
+
+class _FilteredEnvSettingsSource(PydanticBaseSettingsSource):
+    """Wrap env source so blank/placeholder DATABASE_URL env vars do not shadow .env."""
+
+    _DATABASE_URL_KEYS = ("database_url", "DATABASE_URL", "AGENTFLOW_DATABASE_URL")
+
+    def __init__(self, wrapped: PydanticBaseSettingsSource) -> None:
+        super().__init__(wrapped.settings_cls)
+        self._wrapped = wrapped
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        value, field_key, is_complex = self._wrapped.get_field_value(field, field_name)
+        if field_name == "database_url" and isinstance(value, str):
+            if not value.strip() or _contains_placeholder(value):
+                return None, field_key, False
+        return value, field_key, is_complex
+
+    def __call__(self) -> dict[str, Any]:
+        data = dict(self._wrapped())
+        for key in self._DATABASE_URL_KEYS:
+            db_val = data.get(key)
+            if isinstance(db_val, str) and (not db_val.strip() or _contains_placeholder(db_val)):
+                data.pop(key, None)
+        return data
+
+
+class Settings(BaseSettings):
+    """Typed runtime configuration for the AgentFlow backend."""
+
+    app_name: str = "AgentFlow API"
+    app_version: str = "0.1.0"
+    environment: str = "development"
+    api_prefix: str = "/api"
+    cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:5173"]
+
+    # Database settings (loaded from env / root .env; never hardcode credentials)
+    database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTFLOW_DATABASE_URL", "DATABASE_URL"),
+    )
+    db_echo: bool = False
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_pre_ping: bool = True
+    db_connect_timeout: int = 5
+
+    model_config = SettingsConfigDict(
+        env_file=REPO_ROOT_ENV,
+        env_file_encoding="utf-8",
+        env_prefix="AGENTFLOW_",
+        extra="ignore",
+    )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Prevent blank or placeholder OS env vars from overriding root .env."""
+        return (
+            init_settings,
+            _FilteredEnvSettingsSource(env_settings),
+            dotenv_settings,
+            file_secret_settings,
+        )
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: str | list[str]) -> list[str]:
+        """Support comma-separated origins in environment variables."""
+        if isinstance(value, str):
+            return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value: str | None) -> str | None:
+        """Normalize database URL, reject template placeholders, and handle `@` in passwords."""
+        if not isinstance(value, str):
+            return value
+
+        stripped = value.strip()
+        if not stripped:
+            return None
+
+        if _contains_placeholder(stripped):
+            raise ValueError(
+                "Database URL contains template placeholders (<username>, <password>, or "
+                "<database>). Update your root .env file with valid PostgreSQL credentials."
+            )
+
+        return _normalize_authority_at_signs(stripped)
+
+    def require_database_url(self) -> str:
+        """Return the configured database URL or raise a clear configuration error."""
+        if not self.database_url:
+            raise ValueError(
+                "Database URL is not configured. Set DATABASE_URL or "
+                "AGENTFLOW_DATABASE_URL in your environment or root .env file."
+            )
+        return self.database_url
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()

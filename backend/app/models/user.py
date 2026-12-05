@@ -1,0 +1,49 @@
+"""User SQLAlchemy ORM model (authentication fields deferred to a later phase)."""
+
+from typing import TYPE_CHECKING
+import uuid
+
+from sqlalchemy import Boolean, String, Uuid, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, TimestampMixin
+
+if TYPE_CHECKING:
+    from app.models.project import Project
+    from app.models.task import Task
+
+
+class User(Base, TimestampMixin):
+    """Platform user who owns projects and creates orchestration tasks."""
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    email: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    full_name: Mapped[str] = mapped_column(
+        String(150),
+        nullable=False,
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default=text("true"),
+        nullable=False,
+    )
+
+    projects: Mapped[list["Project"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    created_tasks: Mapped[list["Task"]] = relationship(
+        back_populates="created_by_user",
+    )
