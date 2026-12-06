@@ -38,3 +38,9 @@ AgentFlow uses a modular monorepo layout to keep concerns cleanly separated whil
   - Implemented in Phase 2: `User`, `Project`, `Task` (`backend/app/models/` and `backend/app/schemas/`).
   - Planned for Phase 3+: `Subtask`, `Agent`, `Execution`, `AgentMessage`, `Tool`, `Approval`, `Memory`, `Document`, `ExecutionLog`, `Evaluation`.
 - **Schema Versioning**: Alembic (`backend/alembic.ini`, `backend/alembic/env.py`) loads `DATABASE_URL` / `AGENTFLOW_DATABASE_URL` dynamically at runtime so credentials are never committed to configuration files.
+
+## 5. Phase 3 — Project & Task Management Layer
+
+- **Service-Layer Separation**: Database queries, SQL aggregations (`task_count`, `dashboard/stats`), and transaction commit/rollback boundaries live in `backend/app/services/` (`project_service.py`, `task_service.py`, `dashboard_service.py`), keeping FastAPI route handlers thin.
+- **Pre-Auth Project Ownership**: Until Phase 4 introduces authentication, `POST /api/projects` allows omitting `owner_id` and binds projects to a lazily created default workspace user (`workspace@agentflow.local`) so foreign-key integrity on `projects.owner_id` is preserved.
+- **Forward-Compatible Task Migrations**: Migration `0002_phase3_due_date` extends `tasks` with `due_date` (`TIMESTAMPTZ`) and standardizes `status` (`TODO`, `IN_PROGRESS`, `COMPLETED`) and `priority` (`LOW`, `MEDIUM`, `HIGH`, `URGENT`) without altering the existing `0001` migration.

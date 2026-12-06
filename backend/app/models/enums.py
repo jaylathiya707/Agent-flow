@@ -1,4 +1,4 @@
-"""Domain enumerations shared across ORM models and schemas."""
+"""Domain enumerations shared across ORM models, schemas, and query filters."""
 
 from enum import Enum
 
@@ -6,18 +6,68 @@ from enum import Enum
 class TaskStatus(str, Enum):
     """Lifecycle status of an orchestrated task."""
 
-    PENDING = "pending"
-    IN_PROGRESS = "in_progress"
-    AWAITING_APPROVAL = "awaiting_approval"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
+    TODO = "TODO"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    # Phase 2 / future orchestration states preserved for backward compatibility
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+    # Python alias for Phase 2 compatibility (`TaskStatus.PENDING is TaskStatus.TODO`)
+    PENDING = "TODO"
 
 
 class TaskPriority(str, Enum):
     """Scheduling priority for tasks."""
 
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    CRITICAL = "critical"
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    URGENT = "URGENT"
+
+    # Python alias for Phase 2 compatibility
+    CRITICAL = "URGENT"
+
+
+_STATUS_ALIASES: dict[str, TaskStatus] = {
+    "TODO": TaskStatus.TODO,
+    "PENDING": TaskStatus.TODO,
+    "IN_PROGRESS": TaskStatus.IN_PROGRESS,
+    "COMPLETED": TaskStatus.COMPLETED,
+    "AWAITING_APPROVAL": TaskStatus.AWAITING_APPROVAL,
+    "FAILED": TaskStatus.FAILED,
+    "CANCELLED": TaskStatus.CANCELLED,
+}
+
+_PRIORITY_ALIASES: dict[str, TaskPriority] = {
+    "LOW": TaskPriority.LOW,
+    "MEDIUM": TaskPriority.MEDIUM,
+    "HIGH": TaskPriority.HIGH,
+    "URGENT": TaskPriority.URGENT,
+    "CRITICAL": TaskPriority.URGENT,
+}
+
+
+def normalize_task_status(value: TaskStatus | str) -> TaskStatus:
+    """Parse TaskStatus values case-insensitively (including legacy `pending`)."""
+    if isinstance(value, TaskStatus):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        if key in _STATUS_ALIASES:
+            return _STATUS_ALIASES[key]
+    allowed = ", ".join(["TODO", "IN_PROGRESS", "COMPLETED"])
+    raise ValueError(f"Invalid task status '{value}'. Allowed values: {allowed}.")
+
+
+def normalize_task_priority(value: TaskPriority | str) -> TaskPriority:
+    """Parse TaskPriority values case-insensitively (including legacy `critical`)."""
+    if isinstance(value, TaskPriority):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        if key in _PRIORITY_ALIASES:
+            return _PRIORITY_ALIASES[key]
+    allowed = ", ".join(["LOW", "MEDIUM", "HIGH", "URGENT"])
+    raise ValueError(f"Invalid task priority '{value}'. Allowed values: {allowed}.")

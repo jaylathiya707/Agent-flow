@@ -2,8 +2,8 @@
 
 **A Reliability-Aware Multi-Agent AI Orchestration Platform with Adaptive Task Planning, Tool Integration, and Human-in-the-Loop Verification.**
 
-> **Current Status — Phase 2: PostgreSQL Database Integration**
-> This repository includes the Phase 1 React + TypeScript + FastAPI foundation plus Phase 2 PostgreSQL persistence via SQLAlchemy 2.0, Alembic migrations, core `User` / `Project` / `Task` models, and `/api/health/db` connectivity verification. AI agents, authentication, and background workers remain deferred to subsequent phases.
+> **Current Status — Phase 3: Task Management APIs & UI**
+> This repository includes the Phase 1 foundation, Phase 2 PostgreSQL + SQLAlchemy 2.0 + Alembic integration, and Phase 3 Project/Task CRUD APIs, live PostgreSQL dashboard statistics, filtering/search/pagination, and full React SaaS UI. AI agents and authentication remain deferred to subsequent phases.
 
 ---
 
@@ -30,9 +30,9 @@ Agent Flow/
 
 ## Technology Stack
 
-- **Frontend:** React, TypeScript, Vite, Tailwind CSS
-- **Backend:** Python 3.11+, FastAPI, Uvicorn, Pydantic Settings
-- **Future Phases:** LangGraph (`ai_engine`), PostgreSQL + pgvector (`database`), Redis, Celery, Docker
+- **Frontend:** React, TypeScript, Vite, Tailwind CSS v4
+- **Backend:** Python 3.11+, FastAPI, Uvicorn, Pydantic Settings, SQLAlchemy 2.0, Alembic, PostgreSQL (`psycopg`)
+- **Future Phases:** LangGraph (`ai_engine`), `pgvector` (`database`), Redis, Celery, Docker
 
 ---
 
@@ -93,4 +93,4 @@ npm run build
 
 ## Architectural Highlights
 
-See [docs/architecture.md](docs/architecture.md) for detailed explanations of the monorepo boundaries, backend application factory, typed configuration, and frontend-backend connectivity design.
+See [docs/architecture.md](docs/architecture.md), [docs/api.md](docs/api.md), and [docs/phase3-report.md](docs/phase3-report.md) for detailed architecture, REST endpoint contracts, and Phase 3 implementation notes.

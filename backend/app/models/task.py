@@ -1,9 +1,10 @@
 """Task SQLAlchemy ORM model."""
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 import uuid
 
-from sqlalchemy import Boolean, Enum, ForeignKey, String, Text, Uuid, text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -49,10 +50,11 @@ class Task(Base, TimestampMixin):
             TaskStatus,
             name="task_status",
             native_enum=False,
+            length=32,
             values_callable=lambda enum_cls: [member.value for member in enum_cls],
         ),
-        default=TaskStatus.PENDING,
-        server_default=text("'pending'"),
+        default=TaskStatus.TODO,
+        server_default=text("'TODO'"),
         index=True,
         nullable=False,
     )
@@ -61,11 +63,17 @@ class Task(Base, TimestampMixin):
             TaskPriority,
             name="task_priority",
             native_enum=False,
+            length=16,
             values_callable=lambda enum_cls: [member.value for member in enum_cls],
         ),
         default=TaskPriority.MEDIUM,
-        server_default=text("'medium'"),
+        server_default=text("'MEDIUM'"),
         nullable=False,
+    )
+    due_date: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+        nullable=True,
     )
     requires_human_approval: Mapped[bool] = mapped_column(
         Boolean,

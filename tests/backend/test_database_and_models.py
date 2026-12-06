@@ -5,6 +5,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import inspect
@@ -163,3 +164,21 @@ def test_alembic_migrations_models_and_db_health(
         assert "users" not in remaining_tables
         assert "projects" not in remaining_tables
         assert "tasks" not in remaining_tables
+
+
+def test_alembic_revision_ids_fit_version_column_and_chain_is_valid() -> None:
+    """All Alembic revision IDs fit in VARCHAR(32) and form a single linear chain."""
+    cfg = Config(str(ALEMBIC_INI))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    script = ScriptDirectory.from_config(cfg)
+
+    heads = script.get_heads()
+    assert heads == ["0002_phase3_due_date"]
+
+    revisions = list(script.walk_revisions())
+    assert [(rev.revision, rev.down_revision) for rev in revisions] == [
+        ("0002_phase3_due_date", "0001_initial_core_models"),
+        ("0001_initial_core_models", None),
+    ]
+    for rev in revisions:
+        assert len(rev.revision) <= 32, f"Revision ID '{rev.revision}' exceeds 32 characters"
