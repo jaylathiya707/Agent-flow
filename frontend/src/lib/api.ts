@@ -2,20 +2,41 @@ import type {
   DashboardStats,
   DatabaseHealthResponse,
   HealthResponse,
+  LoginPayload,
   Project,
   ProjectCreatePayload,
   ProjectListResponse,
   ProjectUpdatePayload,
+  RegisterPayload,
   Task,
   TaskCreatePayload,
   TaskListResponse,
   TaskQueryParams,
   TaskUpdatePayload,
+  TokenResponse,
+  User,
 } from "../types/api";
 
 export type { HealthResponse } from "../types/api";
 
 const configuredBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+
+// Access token is kept strictly in memory (never localStorage or sessionStorage).
+let inMemoryAccessToken: string | null = null;
+let inFlightRefresh: Promise<TokenResponse | null> | null = null;
+let sessionExpiredCallback: (() => void) | null = null;
+
+export function setAccessToken(token: string | null): void {
+  inMemoryAccessToken = token;
+}
+
+export function clearAccessToken(): void {
+  inMemoryAccessToken = null;
+}
+
+export function setSessionExpiredHandler(handler: (() => void) | null): void {
+  sessionExpiredCallback = handler;
+}
 
 /**
  * Resolve API endpoint path against optional VITE_API_BASE_URL.
@@ -48,9 +69,7 @@ async function parseErrorMessage(response: Response): Promise<string> {
       return body.detail;
     }
     if (Array.isArray(body.detail) && body.detail.length > 0) {
-      return body.detail
-        .map((item) => item.msg || "Validation error")
-        .join("; ");
+      return body.detail.map((item) => item.msg || "Validation error").join("; ");
     }
   } catch {
     // Fall back to HTTP status string if body is not JSON.
@@ -58,21 +77,77 @@ async function parseErrorMessage(response: Response): Promise<string> {
   return `Request failed with HTTP ${response.status}`;
 }
 
+async function performRefreshRequest(): Promise<TokenResponse | null> {
+  if (inFlightRefresh) {
+    return inFlightRefresh;
+  }
+
+  inFlightRefresh = (async () => {
+    try {
+      const response = await fetch(buildApiUrl("/api/auth/refresh"), {
+        method: "POST",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) {
+        clearAccessToken();
+        return null;
+      }
+      const data = (await response.json()) as TokenResponse;
+      setAccessToken(data.access_token);
+      return data;
+    } catch {
+      clearAccessToken();
+      return null;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+
+  return inFlightRefresh;
+}
+
+interface ApiRequestConfig {
+  auth?: boolean;
+  retryOnUnauthorized?: boolean;
+}
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
-  query?: Record<string, string | number | undefined>
+  query?: Record<string, string | number | undefined>,
+  config: ApiRequestConfig = { auth: true, retryOnUnauthorized: true }
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("Accept", "application/json");
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  if (config.auth !== false && inMemoryAccessToken) {
+    headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
+  }
 
   const response = await fetch(buildApiUrl(path, query), {
     ...options,
+    credentials: "include",
     headers,
   });
+
+  if (
+    response.status === 401 &&
+    config.auth !== false &&
+    config.retryOnUnauthorized !== false &&
+    !options.signal?.aborted
+  ) {
+    const refreshed = await performRefreshRequest();
+    if (refreshed) {
+      return apiRequest<T>(path, options, query, {
+        ...config,
+        retryOnUnauthorized: false,
+      });
+    }
+    sessionExpiredCallback?.();
+  }
 
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
@@ -86,7 +161,12 @@ async function apiRequest<T>(
 }
 
 export async function fetchHealthStatus(signal?: AbortSignal): Promise<HealthResponse> {
-  return apiRequest<HealthResponse>("/api/health", { method: "GET", signal });
+  return apiRequest<HealthResponse>(
+    "/api/health",
+    { method: "GET", signal },
+    undefined,
+    { auth: false, retryOnUnauthorized: false }
+  );
 }
 
 export async function fetchDbHealthStatus(
@@ -94,14 +174,61 @@ export async function fetchDbHealthStatus(
 ): Promise<DatabaseHealthResponse> {
   const response = await fetch(buildApiUrl("/api/health/db"), {
     method: "GET",
+    credentials: "include",
     headers: { Accept: "application/json" },
     signal,
   });
-  // Both 200 and 503 return structured DatabaseHealthResponse payloads.
   if (response.status === 200 || response.status === 503) {
     return (await response.json()) as DatabaseHealthResponse;
   }
   throw new Error(await parseErrorMessage(response));
+}
+
+export async function registerUser(payload: RegisterPayload): Promise<User> {
+  return apiRequest<User>(
+    "/api/auth/register",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    undefined,
+    { auth: false, retryOnUnauthorized: false }
+  );
+}
+
+export async function loginUser(payload: LoginPayload): Promise<TokenResponse> {
+  const result = await apiRequest<TokenResponse>(
+    "/api/auth/login",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    undefined,
+    { auth: false, retryOnUnauthorized: false }
+  );
+  setAccessToken(result.access_token);
+  return result;
+}
+
+export async function refreshSession(): Promise<TokenResponse | null> {
+  return performRefreshRequest();
+}
+
+export async function logoutUser(): Promise<void> {
+  try {
+    await apiRequest<{ detail: string }>(
+      "/api/auth/logout",
+      { method: "POST" },
+      undefined,
+      { auth: false, retryOnUnauthorized: false }
+    );
+  } finally {
+    clearAccessToken();
+  }
+}
+
+export async function fetchCurrentUser(signal?: AbortSignal): Promise<User> {
+  return apiRequest<User>("/api/auth/me", { method: "GET", signal });
 }
 
 export async function fetchDashboardStats(signal?: AbortSignal): Promise<DashboardStats> {

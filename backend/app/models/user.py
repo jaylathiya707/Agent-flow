@@ -1,4 +1,4 @@
-"""User SQLAlchemy ORM model (authentication fields deferred to a later phase)."""
+"""User SQLAlchemy ORM model with Argon2 password hash and refresh session relationship."""
 
 from typing import TYPE_CHECKING
 import uuid
@@ -10,11 +10,12 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.project import Project
+    from app.models.refresh_session import RefreshSession
     from app.models.task import Task
 
 
 class User(Base, TimestampMixin):
-    """Platform user who owns projects and creates orchestration tasks."""
+    """Platform user who authenticates, owns projects, and creates tasks."""
 
     __tablename__ = "users"
 
@@ -33,6 +34,10 @@ class User(Base, TimestampMixin):
         String(150),
         nullable=False,
     )
+    password_hash: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         default=True,
@@ -46,4 +51,8 @@ class User(Base, TimestampMixin):
     )
     created_tasks: Mapped[list["Task"]] = relationship(
         back_populates="created_by_user",
+    )
+    refresh_sessions: Mapped[list["RefreshSession"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
     )

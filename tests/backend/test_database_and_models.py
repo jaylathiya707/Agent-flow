@@ -173,10 +173,11 @@ def test_alembic_revision_ids_fit_version_column_and_chain_is_valid() -> None:
     script = ScriptDirectory.from_config(cfg)
 
     heads = script.get_heads()
-    assert heads == ["0002_phase3_due_date"]
+    assert heads == ["0003_phase4_auth_sessions"]
 
     revisions = list(script.walk_revisions())
     assert [(rev.revision, rev.down_revision) for rev in revisions] == [
+        ("0003_phase4_auth_sessions", "0002_phase3_due_date"),
         ("0002_phase3_due_date", "0001_initial_core_models"),
         ("0001_initial_core_models", None),
     ]

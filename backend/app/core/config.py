@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import (
@@ -21,6 +21,8 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "<database>",
     "<host>",
     "<port>",
+    "<jwt-secret>",
+    "<secret>",
 )
 
 
@@ -64,9 +66,12 @@ def _normalize_authority_at_signs(url: str) -> str:
 
 
 class _FilteredEnvSettingsSource(PydanticBaseSettingsSource):
-    """Wrap env source so blank/placeholder DATABASE_URL env vars do not shadow .env."""
+    """Wrap env source so blank/placeholder DATABASE_URL or JWT env vars do not shadow .env."""
 
-    _DATABASE_URL_KEYS = ("database_url", "DATABASE_URL", "AGENTFLOW_DATABASE_URL")
+    _PROTECTED_KEYS: tuple[tuple[str, ...], ...] = (
+        ("database_url", "DATABASE_URL", "AGENTFLOW_DATABASE_URL"),
+        ("jwt_secret_key", "JWT_SECRET_KEY", "AGENTFLOW_JWT_SECRET_KEY"),
+    )
 
     def __init__(self, wrapped: PydanticBaseSettingsSource) -> None:
         super().__init__(wrapped.settings_cls)
@@ -74,17 +79,18 @@ class _FilteredEnvSettingsSource(PydanticBaseSettingsSource):
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         value, field_key, is_complex = self._wrapped.get_field_value(field, field_name)
-        if field_name == "database_url" and isinstance(value, str):
+        if field_name in {"database_url", "jwt_secret_key"} and isinstance(value, str):
             if not value.strip() or _contains_placeholder(value):
                 return None, field_key, False
         return value, field_key, is_complex
 
     def __call__(self) -> dict[str, Any]:
         data = dict(self._wrapped())
-        for key in self._DATABASE_URL_KEYS:
-            db_val = data.get(key)
-            if isinstance(db_val, str) and (not db_val.strip() or _contains_placeholder(db_val)):
-                data.pop(key, None)
+        for key_group in self._PROTECTED_KEYS:
+            for key in key_group:
+                val = data.get(key)
+                if isinstance(val, str) and (not val.strip() or _contains_placeholder(val)):
+                    data.pop(key, None)
         return data
 
 
@@ -95,7 +101,10 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     environment: str = "development"
     api_prefix: str = "/api"
-    cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:5173"]
+    cors_origins: Annotated[list[str], NoDecode] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
 
     # Database settings (loaded from env / root .env; never hardcode credentials)
     database_url: str | None = Field(
@@ -107,6 +116,21 @@ class Settings(BaseSettings):
     db_max_overflow: int = 10
     db_pool_pre_ping: bool = True
     db_connect_timeout: int = 5
+
+    # Authentication & JWT settings (never hardcode JWT secrets)
+    jwt_secret_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTFLOW_JWT_SECRET_KEY", "JWT_SECRET_KEY"),
+    )
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+    refresh_cookie_name: str = "agentflow_refresh_token"
+    refresh_cookie_secure: bool = False
+    refresh_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    refresh_cookie_path: str = "/api/auth"
+    login_rate_limit_max_attempts: int = 5
+    login_rate_limit_window_seconds: int = 60
 
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
@@ -159,6 +183,25 @@ class Settings(BaseSettings):
 
         return _normalize_authority_at_signs(stripped)
 
+    @field_validator("jwt_secret_key", mode="before")
+    @classmethod
+    def normalize_jwt_secret_key(cls, value: str | None) -> str | None:
+        """Normalize JWT secret key and reject template placeholders."""
+        if not isinstance(value, str):
+            return value
+
+        stripped = value.strip()
+        if not stripped:
+            return None
+
+        if _contains_placeholder(stripped):
+            raise ValueError(
+                "JWT secret key contains a template placeholder. Generate a strong secret "
+                "and set AGENTFLOW_JWT_SECRET_KEY in your root .env file."
+            )
+
+        return stripped
+
     def require_database_url(self) -> str:
         """Return the configured database URL or raise a clear configuration error."""
         if not self.database_url:
@@ -168,8 +211,40 @@ class Settings(BaseSettings):
             )
         return self.database_url
 
+    def require_jwt_secret_key(self) -> str:
+        """Return the configured JWT secret key or raise a clear configuration error."""
+        if not self.jwt_secret_key:
+            raise ValueError(
+                "JWT secret key is not configured. Set AGENTFLOW_JWT_SECRET_KEY or "
+                "JWT_SECRET_KEY in your environment or root .env file."
+            )
+        return self.jwt_secret_key
 
-@lru_cache
-def get_settings() -> Settings:
-    """Return a cached Settings instance."""
+
+def _get_env_cache_key() -> tuple[str | None, int | None]:
+    """Return (env_file_path, mtime_ns) so edits to .env invalidate cached settings."""
+    env_file = Settings.model_config.get("env_file")
+    if isinstance(env_file, (str, Path)):
+        path = Path(env_file)
+        if path.is_file():
+            return str(path), path.stat().st_mtime_ns
+        return str(path), None
+    return None, None
+
+
+@lru_cache(maxsize=4)
+def _load_settings_cached(
+    _env_path: str | None,
+    _env_mtime_ns: int | None,
+) -> Settings:
+    """Load Settings cached per (.env path, modification timestamp)."""
     return Settings()
+
+
+def get_settings() -> Settings:
+    """Return a cached Settings instance that refreshes when .env changes."""
+    env_path, env_mtime_ns = _get_env_cache_key()
+    return _load_settings_cached(env_path, env_mtime_ns)
+
+
+get_settings.cache_clear = _load_settings_cached.cache_clear  # type: ignore[attr-defined]

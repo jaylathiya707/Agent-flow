@@ -1,4 +1,4 @@
-"""Task persistence, filtering, sorting, and pagination services."""
+"""Task persistence, ownership verification, filtering, sorting, and pagination services."""
 
 from datetime import datetime, timezone
 import logging
@@ -12,14 +12,18 @@ from sqlalchemy.orm import Session
 from app.models.enums import TaskPriority, TaskStatus
 from app.models.project import Project
 from app.models.task import Task
-from app.models.user import User
 from app.schemas.task import (
     ProjectTaskCreate,
     TaskListResponse,
     TaskRead,
     TaskUpdate,
 )
-from app.services.exceptions import ResourceNotFoundError, ServiceDatabaseError
+from app.services.exceptions import (
+    ForbiddenError,
+    ResourceNotFoundError,
+    ServiceDatabaseError,
+)
+from app.services.project_service import _get_owned_project_or_raise
 
 logger = logging.getLogger(__name__)
 
@@ -66,24 +70,37 @@ def _to_task_read(
     )
 
 
+def _get_owned_task_or_raise(
+    db: Session,
+    task_id: uuid.UUID,
+    owner_id: uuid.UUID,
+) -> tuple[Task, Project]:
+    """Fetch a task with its parent project and verify project ownership."""
+    row = db.execute(
+        select(Task, Project)
+        .join(Project, Task.project_id == Project.id)
+        .where(Task.id == task_id)
+    ).first()
+    if row is None:
+        raise ResourceNotFoundError(f"Task '{task_id}' was not found.")
+    task, project = row
+    if project.owner_id != owner_id:
+        raise ForbiddenError("You do not have permission to access this task.")
+    return task, project
+
+
 def create_task(
     db: Session,
     project_id: uuid.UUID,
+    user_id: uuid.UUID,
     payload: ProjectTaskCreate,
 ) -> TaskRead:
-    """Create a task within an existing project."""
-    project = db.get(Project, project_id)
-    if project is None:
-        raise ResourceNotFoundError(f"Project '{project_id}' was not found.")
-
-    if payload.created_by_id is not None:
-        creator = db.get(User, payload.created_by_id)
-        if creator is None:
-            raise ResourceNotFoundError(f"User '{payload.created_by_id}' was not found.")
+    """Create a task within an owned project."""
+    project = _get_owned_project_or_raise(db, project_id, user_id)
 
     task = Task(
         project_id=project.id,
-        created_by_id=payload.created_by_id,
+        created_by_id=user_id,
         title=payload.title,
         description=payload.description,
         status=payload.status,
@@ -106,6 +123,7 @@ def create_task(
 def list_tasks(
     db: Session,
     *,
+    owner_id: uuid.UUID,
     project_id: uuid.UUID | None = None,
     status: TaskStatus | None = None,
     priority: TaskPriority | None = None,
@@ -115,13 +133,11 @@ def list_tasks(
     limit: int = 20,
     offset: int = 0,
 ) -> TaskListResponse:
-    """List tasks with optional project, status, priority, search, sort, and pagination."""
+    """List tasks belonging to projects owned by `owner_id`."""
     if project_id is not None:
-        project = db.get(Project, project_id)
-        if project is None:
-            raise ResourceNotFoundError(f"Project '{project_id}' was not found.")
+        _get_owned_project_or_raise(db, project_id, owner_id)
 
-    filters = []
+    filters = [Project.owner_id == owner_id]
     if project_id is not None:
         filters.append(Task.project_id == project_id)
     if status is not None:
@@ -131,7 +147,15 @@ def list_tasks(
     if search and search.strip():
         filters.append(Task.title.ilike(f"%{search.strip()}%"))
 
-    total = db.scalar(select(func.count(Task.id)).where(*filters)) or 0
+    total = (
+        db.scalar(
+            select(func.count(Task.id))
+            .select_from(Task)
+            .join(Project, Task.project_id == Project.id)
+            .where(*filters)
+        )
+        or 0
+    )
 
     if sort_by == "due_date":
         primary_order = (
@@ -163,29 +187,26 @@ def list_tasks(
     return TaskListResponse(items=items, total=int(total), limit=limit, offset=offset)
 
 
-def get_task(db: Session, task_id: uuid.UUID) -> TaskRead:
-    """Retrieve a single task by ID."""
-    stmt = (
-        select(Task, Project.name.label("project_name"))
-        .join(Project, Task.project_id == Project.id)
-        .where(Task.id == task_id)
-    )
-    row = db.execute(stmt).first()
-    if row is None:
-        raise ResourceNotFoundError(f"Task '{task_id}' was not found.")
-    task, project_name = row
-    return _to_task_read(task, project_name=project_name)
+def get_task(
+    db: Session,
+    task_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+) -> TaskRead:
+    """Retrieve a single task by ID after verifying project ownership."""
+    task, project = _get_owned_task_or_raise(db, task_id, owner_id)
+    return _to_task_read(task, project_name=project.name)
 
 
 def update_task(
     db: Session,
     task_id: uuid.UUID,
     payload: TaskUpdate,
+    *,
+    owner_id: uuid.UUID,
 ) -> TaskRead:
-    """Apply partial updates to an existing task."""
-    task = db.get(Task, task_id)
-    if task is None:
-        raise ResourceNotFoundError(f"Task '{task_id}' was not found.")
+    """Apply partial updates to an owned task."""
+    task, project = _get_owned_task_or_raise(db, task_id, owner_id)
 
     updates = payload.model_dump(exclude_unset=True)
     for field, value in updates.items():
@@ -199,15 +220,17 @@ def update_task(
         logger.warning("Failed to update task %s: %s", task_id, type(exc).__name__)
         raise ServiceDatabaseError("Unable to update task due to a database error.") from exc
 
-    project = db.get(Project, task.project_id)
-    return _to_task_read(task, project_name=project.name if project else None)
+    return _to_task_read(task, project_name=project.name)
 
 
-def delete_task(db: Session, task_id: uuid.UUID) -> None:
-    """Delete a task by ID."""
-    task = db.get(Task, task_id)
-    if task is None:
-        raise ResourceNotFoundError(f"Task '{task_id}' was not found.")
+def delete_task(
+    db: Session,
+    task_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+) -> None:
+    """Delete an owned task."""
+    task, _ = _get_owned_task_or_raise(db, task_id, owner_id)
 
     try:
         db.delete(task)

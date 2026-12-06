@@ -2,8 +2,8 @@
 
 **A Reliability-Aware Multi-Agent AI Orchestration Platform with Adaptive Task Planning, Tool Integration, and Human-in-the-Loop Verification.**
 
-> **Current Status — Phase 3: Task Management APIs & UI**
-> This repository includes the Phase 1 foundation, Phase 2 PostgreSQL + SQLAlchemy 2.0 + Alembic integration, and Phase 3 Project/Task CRUD APIs, live PostgreSQL dashboard statistics, filtering/search/pagination, and full React SaaS UI. AI agents and authentication remain deferred to subsequent phases.
+> **Current Status — Phase 4: Authentication & Authorization**
+> This repository includes the Phase 1 foundation, Phase 2 PostgreSQL + SQLAlchemy 2.0 + Alembic integration, Phase 3 Project/Task/Dashboard modules, and Phase 4 Argon2id authentication, short-lived JWT access tokens, HttpOnly rotating refresh cookies with reuse detection, login rate limiting, and strict per-user resource ownership enforcement. AI agents and orchestration workflows remain deferred to later phases.
 
 ---
 
@@ -93,4 +93,4 @@ npm run build
 
 ## Architectural Highlights
 
-See [docs/architecture.md](docs/architecture.md), [docs/api.md](docs/api.md), and [docs/phase3-report.md](docs/phase3-report.md) for detailed architecture, REST endpoint contracts, and Phase 3 implementation notes.
+See [docs/architecture.md](docs/architecture.md), [docs/api.md](docs/api.md), [docs/phase3-report.md](docs/phase3-report.md), and [docs/phase4-report.md](docs/phase4-report.md) for detailed architecture, REST endpoint contracts, and phase implementation reports.

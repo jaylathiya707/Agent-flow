@@ -5,13 +5,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes import (
+    auth_router,
     dashboard_router,
     health_router,
     projects_router,
     tasks_router,
 )
 from app.core.config import get_settings
-from app.services.exceptions import ResourceNotFoundError, ServiceDatabaseError
+from app.services.exceptions import (
+    AuthConfigurationError,
+    AuthenticationError,
+    ConflictError,
+    ForbiddenError,
+    RateLimitExceededError,
+    ResourceNotFoundError,
+    ServiceDatabaseError,
+)
 
 
 def create_app() -> FastAPI:
@@ -35,6 +44,27 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @application.exception_handler(AuthenticationError)
+    async def handle_authentication_error(
+        _request: Request,
+        exc: AuthenticationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": str(exc)},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    @application.exception_handler(ForbiddenError)
+    async def handle_forbidden_error(
+        _request: Request,
+        exc: ForbiddenError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": str(exc)},
+        )
+
     @application.exception_handler(ResourceNotFoundError)
     async def handle_not_found(
         _request: Request,
@@ -42,6 +72,37 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": str(exc)},
+        )
+
+    @application.exception_handler(ConflictError)
+    async def handle_conflict(
+        _request: Request,
+        exc: ConflictError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
+
+    @application.exception_handler(RateLimitExceededError)
+    async def handle_rate_limit(
+        _request: Request,
+        exc: RateLimitExceededError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": str(exc)},
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+    @application.exception_handler(AuthConfigurationError)
+    async def handle_auth_config_error(
+        _request: Request,
+        exc: AuthConfigurationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": str(exc)},
         )
 
@@ -56,6 +117,7 @@ def create_app() -> FastAPI:
         )
 
     application.include_router(health_router, prefix=settings.api_prefix)
+    application.include_router(auth_router, prefix=settings.api_prefix)
     application.include_router(projects_router, prefix=settings.api_prefix)
     application.include_router(tasks_router, prefix=settings.api_prefix)
     application.include_router(dashboard_router, prefix=settings.api_prefix)

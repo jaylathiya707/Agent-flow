@@ -1,9 +1,21 @@
-"""Domain exceptions raised by service layer modules."""
+"""Re-export domain exceptions for service layer callers."""
 
+from app.core.exceptions import (
+    AuthConfigurationError,
+    AuthenticationError,
+    ConflictError,
+    ForbiddenError,
+    RateLimitExceededError,
+    ResourceNotFoundError,
+    ServiceDatabaseError,
+)
 
-class ResourceNotFoundError(LookupError):
-    """Raised when a requested database entity does not exist."""
-
-
-class ServiceDatabaseError(RuntimeError):
-    """Raised when a persistence operation fails without exposing DB internals."""
+__all__ = [
+    "AuthConfigurationError",
+    "AuthenticationError",
+    "ConflictError",
+    "ForbiddenError",
+    "RateLimitExceededError",
+    "ResourceNotFoundError",
+    "ServiceDatabaseError",
+]

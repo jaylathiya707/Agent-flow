@@ -44,3 +44,14 @@ AgentFlow uses a modular monorepo layout to keep concerns cleanly separated whil
 - **Service-Layer Separation**: Database queries, SQL aggregations (`task_count`, `dashboard/stats`), and transaction commit/rollback boundaries live in `backend/app/services/` (`project_service.py`, `task_service.py`, `dashboard_service.py`), keeping FastAPI route handlers thin.
 - **Pre-Auth Project Ownership**: Until Phase 4 introduces authentication, `POST /api/projects` allows omitting `owner_id` and binds projects to a lazily created default workspace user (`workspace@agentflow.local`) so foreign-key integrity on `projects.owner_id` is preserved.
 - **Forward-Compatible Task Migrations**: Migration `0002_phase3_due_date` extends `tasks` with `due_date` (`TIMESTAMPTZ`) and standardizes `status` (`TODO`, `IN_PROGRESS`, `COMPLETED`) and `priority` (`LOW`, `MEDIUM`, `HIGH`, `URGENT`) without altering the existing `0001` migration.
+
+## 6. Phase 4 — Authentication, Refresh Rotation & Ownership Isolation
+
+- **Password & Token Security (`backend/app/core/security.py`)**:
+  - Passwords are hashed with **Argon2id** (`argon2-cffi`) and verified in constant time (including dummy verification when an email is absent).
+  - Short-lived JWT access tokens (`15` minutes default, `type="access"`) are signed using an environment-configured `AGENTFLOW_JWT_SECRET_KEY`.
+  - Stateful refresh tokens (`type="refresh"`, `jti`, `family_id`) are stored only as SHA-256 digests in `refresh_sessions` (`0003_phase4_auth_sessions`), rotated on every `/api/auth/refresh`, and delivered strictly via `HttpOnly`, `SameSite=Lax` cookies scoped to `/api/auth`.
+  - Refresh-token replay triggers **family-wide revocation** across `family_id`.
+- **Rate Limiting (`backend/app/core/rate_limit.py`)**: Sliding-window failed-login limiter per `(client_ip, email)` returning `429 Too Many Requests` with `Retry-After`.
+- **Service-Layer Ownership Enforcement**: Removed the temporary `workspace@agentflow.local` fallback; `project_service`, `task_service`, and `dashboard_service` enforce `owner_id == current_user.id` at the query boundary to prevent IDOR/BOLA.
+- **Frontend Token Hygiene (`frontend/src/lib/api.ts`)**: Keeps access tokens strictly in memory (never `localStorage`/`sessionStorage`), sends `credentials: "include"`, and deduplicates concurrent `401` refresh calls via a single-flight promise lock.

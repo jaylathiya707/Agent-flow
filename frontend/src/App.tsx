@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
 import { ProjectModal } from "./components/ProjectModal";
@@ -6,15 +7,20 @@ import { ProjectsView } from "./components/ProjectsView";
 import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
+  clearAccessToken,
   createProject,
   createTask,
   deleteProject,
   deleteTask,
+  fetchCurrentUser,
   fetchDashboardStats,
   fetchDbHealthStatus,
   fetchHealthStatus,
   fetchProjects,
   fetchTasks,
+  logoutUser,
+  refreshSession,
+  setSessionExpiredHandler,
   updateProject,
   updateTask,
 } from "./lib/api";
@@ -30,6 +36,7 @@ import type {
   TaskPriority,
   TaskStatus,
   TaskUpdatePayload,
+  User,
 } from "./types/api";
 
 type ActiveTab = "dashboard" | "projects" | "tasks";
@@ -42,6 +49,14 @@ interface NotificationState {
 const TASKS_PAGE_SIZE = 10;
 
 export function App() {
+  // Authentication state
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authBanner, setAuthBanner] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>("dashboard");
   const [notification, setNotification] = useState<NotificationState | null>(null);
 
@@ -88,9 +103,76 @@ export function App() {
   const [deletingProject, setDeletingProject] = useState<Project | null>(null);
   const [deletingTask, setDeletingTask] = useState<Task | null>(null);
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
+  }, []);
+
+  const clearWorkspaceData = useCallback(() => {
+    setStats(null);
+    setProjects([]);
+    setTasks([]);
+    setTasksTotal(0);
+    setSelectedProjectId("");
+    setTaskSearch("");
+    setProjectSearch("");
+    setStatusFilter("");
+    setPriorityFilter("");
+    setTaskOffset(0);
+    setActiveTab("dashboard");
+    setNotification(null);
+  }, []);
+
+  // Register global session-expiration handler
+  useEffect(() => {
+    setSessionExpiredHandler(() => {
+      clearAccessToken();
+      setCurrentUser(null);
+      clearWorkspaceData();
+      setAuthBanner({
+        type: "error",
+        text: "Your session has expired. Please sign in again.",
+      });
+    });
+    return () => setSessionExpiredHandler(null);
+  }, [clearWorkspaceData]);
+
+  // Restore session silently via HttpOnly refresh cookie on initial page load
+  useEffect(() => {
+    let active = true;
+    const restoreSession = async () => {
+      setAuthChecking(true);
+      try {
+        const refreshed = await refreshSession();
+        if (!active) {
+          return;
+        }
+        if (refreshed) {
+          const profile = await fetchCurrentUser();
+          if (active) {
+            setCurrentUser(profile);
+            setAuthBanner(null);
+          }
+        } else {
+          setCurrentUser(null);
+        }
+      } catch {
+        if (active) {
+          clearAccessToken();
+          setCurrentUser(null);
+        }
+      } finally {
+        if (active) {
+          setAuthChecking(false);
+        }
+      }
+    };
+
+    void restoreSession();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -191,31 +273,64 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
     const controller = new AbortController();
     void loadHealth(controller.signal);
     void loadStats(controller.signal);
     return () => controller.abort();
-  }, [loadHealth, loadStats]);
+  }, [currentUser, loadHealth, loadStats]);
 
   useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
     const controller = new AbortController();
     void loadProjects(projectSearch, controller.signal);
     return () => controller.abort();
-  }, [loadProjects, projectSearch]);
+  }, [currentUser, loadProjects, projectSearch]);
 
   useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
     const controller = new AbortController();
     void loadTasks(controller.signal);
     return () => controller.abort();
-  }, [loadTasks]);
+  }, [currentUser, loadTasks]);
 
   const refreshWorkspace = useCallback(async () => {
-    await Promise.all([
-      loadStats(),
-      loadProjects(projectSearch),
-      loadTasks(),
-    ]);
+    await Promise.all([loadStats(), loadProjects(projectSearch), loadTasks()]);
   }, [loadStats, loadProjects, projectSearch, loadTasks]);
+
+  const handleAuthenticated = async (user: User) => {
+    setAuthBanner(null);
+    setCurrentUser(user);
+    try {
+      const verifiedProfile = await fetchCurrentUser();
+      setCurrentUser(verifiedProfile);
+    } catch {
+      // Keep profile returned from login if /me is interrupted.
+    }
+  };
+
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    try {
+      await logoutUser();
+    } catch {
+      clearAccessToken();
+    } finally {
+      setCurrentUser(null);
+      clearWorkspaceData();
+      setAuthBanner({
+        type: "success",
+        text: "You have been signed out.",
+      });
+      setLoggingOut(false);
+    }
+  };
 
   const handleProjectSubmit = async (
     payload: ProjectCreatePayload | ProjectUpdatePayload
@@ -329,6 +444,29 @@ export function App() {
     }
   };
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center px-4">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 px-6 py-5 text-center space-y-2">
+          <div className="mx-auto h-9 w-9 rounded-lg bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-400 font-semibold text-sm">
+            AF
+          </div>
+          <p className="text-sm font-medium text-white">Verifying AgentFlow session...</p>
+          <p className="text-xs text-slate-400">Checking authentication status</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthView
+        bannerMessage={authBanner}
+        onAuthenticated={(user) => void handleAuthenticated(user)}
+      />
+    );
+  }
+
   const isBackendHealthy = health?.status === "ok" && !healthError;
   const isDbHealthy = Boolean(dbHealth?.connected);
 
@@ -336,7 +474,7 @@ export function App() {
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       {/* Top Navigation */}
       <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur sticky top-0 z-30">
-        <div className="mx-auto max-w-6xl px-6 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="mx-auto max-w-6xl px-6 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="h-9 w-9 rounded-lg bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-400 font-semibold text-sm">
@@ -351,8 +489,11 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3">
-            <nav className="flex items-center rounded-lg border border-slate-800 bg-slate-900/80 p-1" aria-label="Main navigation">
+          <div className="flex flex-wrap items-center justify-between lg:justify-end gap-3">
+            <nav
+              className="flex items-center rounded-lg border border-slate-800 bg-slate-900/80 p-1"
+              aria-label="Main navigation"
+            >
               {(
                 [
                   { id: "dashboard", label: "Dashboard" },
@@ -401,6 +542,24 @@ export function App() {
                     ? "API Up • DB Offline"
                     : "Backend Unreachable"}
             </span>
+
+            {/* Current User Profile & Logout */}
+            <div className="flex items-center gap-2.5 pl-2 border-l border-slate-800">
+              <div className="text-right hidden sm:block">
+                <p className="text-xs font-medium text-white leading-tight">
+                  {currentUser.full_name}
+                </p>
+                <p className="text-[11px] text-slate-400 leading-tight">{currentUser.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                disabled={loggingOut}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {loggingOut ? "Signing out..." : "Logout"}
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -543,7 +702,7 @@ export function App() {
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 3 Project & Task Management
+        AgentFlow • Phase 4 Authenticated Workspace
       </footer>
 
       {/* Modals */}

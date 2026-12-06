@@ -1,6 +1,7 @@
-"""Dashboard aggregation queries backed by the relational database."""
+"""Dashboard aggregation queries scoped to the authenticated user."""
 
 from datetime import datetime, timezone
+import uuid
 
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
@@ -11,11 +12,17 @@ from app.models.task import Task
 from app.schemas.dashboard import DashboardStatsResponse
 
 
-def get_dashboard_stats(db: Session) -> DashboardStatsResponse:
-    """Compute real-time project and task metrics directly from the database."""
+def get_dashboard_stats(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+) -> DashboardStatsResponse:
+    """Compute real-time project and task metrics scoped to `owner_id`."""
     now_utc = datetime.now(timezone.utc)
 
-    total_projects = db.scalar(select(func.count(Project.id))) or 0
+    total_projects = (
+        db.scalar(select(func.count(Project.id)).where(Project.owner_id == owner_id)) or 0
+    )
 
     row = db.execute(
         select(
@@ -58,6 +65,9 @@ def get_dashboard_stats(db: Session) -> DashboardStatsResponse:
                 0,
             ).label("overdue_tasks"),
         )
+        .select_from(Task)
+        .join(Project, Task.project_id == Project.id)
+        .where(Project.owner_id == owner_id)
     ).one()
 
     return DashboardStatsResponse(

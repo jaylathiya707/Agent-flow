@@ -1,7 +1,9 @@
-# AgentFlow REST API Reference (Phase 3)
+# AgentFlow REST API Reference (Phase 4)
 
 Base URL (local development): `http://127.0.0.1:8000/api`  
 Interactive Swagger UI: `http://127.0.0.1:8000/docs`
+
+> **Authentication Requirement:** All `/api/projects*`, `/api/tasks*`, `/api/dashboard/stats`, and `/api/auth/me` endpoints require `Authorization: Bearer <access_token>`. Refresh and logout use the HttpOnly `agentflow_refresh_token` cookie scoped to `/api/auth`.
 
 ---
 
@@ -15,10 +17,32 @@ Executes a `SELECT 1` probe against PostgreSQL and returns connection status and
 
 ---
 
-## Project Endpoints
+## Authentication Endpoints
+
+### `POST /api/auth/register`
+Create a new user account (`201 Created`, `409 Conflict` if email already registered, `422` on weak password or invalid email).
+- **Body:** `full_name`, `email`, `password` (minimum 8 chars with uppercase, lowercase, and digit).
+- **Response:** Safe `UserRead` object (`password_hash` is never returned).
+
+### `POST /api/auth/login`
+Authenticate credentials with Argon2id verification (`200 OK`, `401` generic invalid-credentials error, `429` after exceeding failed login attempts).
+- **Response:** `TokenResponse` (`access_token`, `token_type: "bearer"`, `expires_in`, `user`) and sets the HttpOnly `agentflow_refresh_token` cookie (`SameSite=Lax`, `Path=/api/auth`).
+
+### `POST /api/auth/refresh`
+Validate the HttpOnly refresh cookie, enforce token-family reuse detection, rotate the refresh session in PostgreSQL, set a fresh HttpOnly cookie, and return a new `TokenResponse` (`200 OK`, `401` on invalid/expired/reused token).
+
+### `POST /api/auth/logout`
+Revoke the active refresh session family in PostgreSQL and clear the HttpOnly refresh cookie (`200 OK`).
+
+### `GET /api/auth/me`
+Return the authenticated user's safe `UserRead` profile (`200 OK`, `401` if unauthenticated).
+
+---
+
+## Project Endpoints (Authenticated & Owner-Scoped)
 
 ### `POST /api/projects`
-Create a new project (`201 Created`).
+Create a new project owned by the authenticated user (`201 Created`).
 - **Body:**
   ```json
   {
@@ -27,7 +51,7 @@ Create a new project (`201 Created`).
     "is_archived": false
   }
   ```
-- **Notes:** `owner_id` is optional prior to Phase 4 authentication; when omitted, projects are assigned to the default workspace user (`workspace@agentflow.local`).
+- **Notes:** Ownership is always derived from the authenticated Bearer token (`current_user.id`); accessing or mutating another user's project returns `403 Forbidden`.
 
 ### `GET /api/projects`
 List projects with aggregated `task_count` (`200 OK`).

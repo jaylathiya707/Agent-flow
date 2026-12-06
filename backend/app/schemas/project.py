@@ -24,9 +24,7 @@ class ProjectBase(BaseModel):
 
 
 class ProjectCreate(ProjectBase):
-    """Payload for creating a Project record."""
-
-    owner_id: uuid.UUID | None = None
+    """Payload for creating a Project owned by the authenticated user."""
 
 
 class ProjectUpdate(BaseModel):

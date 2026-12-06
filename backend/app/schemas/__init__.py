@@ -1,5 +1,11 @@
 """Pydantic schema exports for AgentFlow."""
 
+from app.schemas.auth import (
+    AuthMessageResponse,
+    TokenResponse,
+    UserLoginRequest,
+    UserRegisterRequest,
+)
 from app.schemas.dashboard import DashboardStatsResponse
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
 from app.schemas.project import (
@@ -18,6 +24,7 @@ from app.schemas.task import (
 from app.schemas.user import UserCreate, UserRead, UserUpdate
 
 __all__ = [
+    "AuthMessageResponse",
     "DashboardStatsResponse",
     "DatabaseHealthResponse",
     "HealthResponse",
@@ -30,7 +37,10 @@ __all__ = [
     "TaskListResponse",
     "TaskRead",
     "TaskUpdate",
+    "TokenResponse",
     "UserCreate",
+    "UserLoginRequest",
     "UserRead",
+    "UserRegisterRequest",
     "UserUpdate",
 ]
