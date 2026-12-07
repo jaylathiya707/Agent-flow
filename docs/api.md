@@ -220,3 +220,36 @@ Delete one owned terminal execution (`SUCCEEDED`, `FAILED`, `CANCELLED`) along w
 
 ### `DELETE /api/executions`
 Clear all eligible terminal executions owned by the authenticated user (`200 OK`, returns `deleted_count`, `skipped_active_count`, `detail`), leaving active executions and other users' records untouched.
+
+---
+
+## LangGraph Multi-Agent Orchestration Endpoints (Authenticated & Owner-Scoped)
+
+All orchestration endpoints require `Authorization: Bearer <access_token>` and enforce `owner_id == current_user.id`.
+
+### `POST /api/orchestration/start`
+Start a checkpointed LangGraph workflow (`Input Validation -> Research -> Planner -> Plan Validation -> Human Approval`). Pauses at `AWAITING_APPROVAL` with `PlanningSession` in `DRAFT` until approved (`201 Created`, `409 Conflict` if duplicate active workflow for the same goal).
+
+### `GET /api/orchestration`
+Return paginated `WorkflowRunSummary` items owned by the authenticated user (`status`, `limit` `1..50`, `offset` `>= 0`).
+
+### `GET /api/orchestration/{workflow_id}`
+Retrieve full `WorkflowRunRead` state, research/plan/execution summaries, stage timeline, log messages, and final result (`200 OK`, `403`/`404`).
+
+### `POST /api/orchestration/{workflow_id}/approve`
+Revalidate & approve the workflow's `DRAFT` plan (`200 OK`), creating `Project` and `Task` records and setting `workflow_status` to `APPROVED` (or resumes immediately when `resume_immediately=true`).
+
+### `POST /api/orchestration/{workflow_id}/reject`
+Reject an awaiting workflow & its draft plan cleanly without executing (`workflow_status` -> `REJECTED`).
+
+### `POST /api/orchestration/{workflow_id}/resume`
+Resume an `APPROVED` checkpointed workflow through Execution & Verification (`COMPLETED`), or retry a `FAILED` execution within `retry_count < max_retries` (`409 Conflict` when still `AWAITING_APPROVAL`, `REJECTED`, `CANCELLED`, or retry limit exhausted).
+
+### `POST /api/orchestration/{workflow_id}/cancel`
+Safely cancel a non-terminal workflow (`workflow_status` -> `CANCELLED`).
+
+### `DELETE /api/orchestration/{workflow_id}`
+Delete one owned terminal workflow (`COMPLETED`, `FAILED`, `REJECTED`, `CANCELLED`) along with its LangGraph checkpoints and pending writes (`204 No Content`, `401` unauthenticated, `403` wrong owner, `404` missing, `409 Conflict` if active or awaiting approval). Never deletes `Project`, `Task`, `ResearchReport`, `PlanningSession`, or `ExecutionSession` records.
+
+### `DELETE /api/orchestration`
+Clear all eligible terminal workflows and their LangGraph checkpoints belonging to the current user (`200 OK`, returning `{"deleted_count": <int>, "skipped_active_count": <int>, "detail": "<str>"}`), preserving active/awaiting-approval workflows and other users' history.

@@ -21,6 +21,16 @@ from app.schemas.execution import (
     ToolExecutionRecordRead,
 )
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
+from app.schemas.orchestration import (
+    WorkflowApproveRequest,
+    WorkflowHistoryClearResponse,
+    WorkflowListResponse,
+    WorkflowRejectRequest,
+    WorkflowResumeRequest,
+    WorkflowRunRead,
+    WorkflowRunSummary,
+    WorkflowStartRequest,
+)
 from app.schemas.planner import (
     PlanApproveRequest,
     PlanApproveResponse,
@@ -103,4 +113,12 @@ __all__ = [
     "UserRead",
     "UserRegisterRequest",
     "UserUpdate",
+    "WorkflowApproveRequest",
+    "WorkflowHistoryClearResponse",
+    "WorkflowListResponse",
+    "WorkflowRejectRequest",
+    "WorkflowResumeRequest",
+    "WorkflowRunRead",
+    "WorkflowRunSummary",
+    "WorkflowStartRequest",
 ]

@@ -109,6 +109,8 @@ def test_alembic_migrations_models_and_db_health(
             "execution_task_attempts",
             "execution_events",
             "tool_execution_records",
+            "workflow_runs",
+            "workflow_checkpoints",
             "alembic_version",
         }.issubset(tables)
 
@@ -184,10 +186,11 @@ def test_alembic_revision_ids_fit_version_column_and_chain_is_valid() -> None:
     script = ScriptDirectory.from_config(cfg)
 
     heads = script.get_heads()
-    assert heads == ["0006_phase6b_execution_tables"]
+    assert heads == ["0007_phase7_orchestration"]
 
     revisions = list(script.walk_revisions())
     assert [(rev.revision, rev.down_revision) for rev in revisions] == [
+        ("0007_phase7_orchestration", "0006_phase6b_execution_tables"),
         ("0006_phase6b_execution_tables", "0005_phase6a_research_reports"),
         ("0005_phase6a_research_reports", "0004_phase5_planner_tables"),
         ("0004_phase5_planner_tables", "0003_phase4_auth_sessions"),

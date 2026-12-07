@@ -28,6 +28,7 @@ from app.models.enums import (
     ResearchValidationStatus,
     TaskPriority,
     TaskStatus,
+    WorkflowStatus,
 )
 from app.models.execution import (
     ExecutionEvent,
@@ -35,6 +36,7 @@ from app.models.execution import (
     ExecutionTaskAttempt,
     ToolExecutionRecord,
 )
+from app.models.workflow import WorkflowCheckpoint, WorkflowRun
 from app.models.planner import (
     PlanningMilestone,
     PlanningSession,
@@ -82,4 +84,7 @@ __all__ = [
     "TaskStatus",
     "ToolExecutionRecord",
     "User",
+    "WorkflowCheckpoint",
+    "WorkflowRun",
+    "WorkflowStatus",
 ]

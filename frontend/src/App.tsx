@@ -3,6 +3,7 @@ import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
 import { ExecutionView } from "./components/ExecutionView";
+import { OrchestrationView } from "./components/OrchestrationView";
 import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
 import { ProjectsView } from "./components/ProjectsView";
@@ -11,10 +12,13 @@ import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
   approvePlan,
+  approveWorkflow,
   cancelExecution,
+  cancelWorkflow,
   clearAccessToken,
   clearExecutionHistory,
   clearPlanHistory,
+  clearWorkflowHistory,
   createProject,
   createTask,
   deleteExecution,
@@ -22,6 +26,7 @@ import {
   deleteProject,
   deleteResearchReport,
   deleteTask,
+  deleteWorkflow,
   fetchCurrentUser,
   fetchDashboardStats,
   fetchDbHealthStatus,
@@ -35,14 +40,19 @@ import {
   fetchResearchHistory,
   fetchResearchReport,
   fetchTasks,
+  fetchWorkflow,
+  fetchWorkflows,
   generatePlan,
   generateResearch,
   logoutUser,
   refreshSession,
   rejectPlan,
+  rejectWorkflow,
+  resumeWorkflow,
   retryExecution,
   setSessionExpiredHandler,
   startExecution,
+  startWorkflow,
   updateProject,
   updateTask,
   validatePlan,
@@ -73,6 +83,10 @@ import type {
   TaskStatus,
   TaskUpdatePayload,
   User,
+  WorkflowApprovePayload,
+  WorkflowRun,
+  WorkflowRunSummary,
+  WorkflowStartPayload,
 } from "./types/api";
 
 type ActiveTab =
@@ -81,7 +95,8 @@ type ActiveTab =
   | "tasks"
   | "research"
   | "planner"
-  | "executions";
+  | "executions"
+  | "workflows";
 
 interface NotificationState {
   type: "success" | "error";
@@ -181,6 +196,19 @@ export function App() {
   const [executionRefreshingEvents, setExecutionRefreshingEvents] = useState(false);
   const [executionError, setExecutionError] = useState<string | null>(null);
 
+  // Orchestration workflow state
+  const [activeWorkflow, setActiveWorkflow] = useState<WorkflowRun | null>(null);
+  const [workflowHistory, setWorkflowHistory] = useState<WorkflowRunSummary[]>([]);
+  const [workflowHistoryLoading, setWorkflowHistoryLoading] = useState(false);
+  const [workflowStarting, setWorkflowStarting] = useState(false);
+  const [workflowApproving, setWorkflowApproving] = useState(false);
+  const [workflowRejecting, setWorkflowRejecting] = useState(false);
+  const [workflowResuming, setWorkflowResuming] = useState(false);
+  const [workflowCancelling, setWorkflowCancelling] = useState(false);
+  const [workflowDeletingId, setWorkflowDeletingId] = useState<string | null>(null);
+  const [workflowClearingHistory, setWorkflowClearingHistory] = useState(false);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -211,6 +239,11 @@ export function App() {
     setExecutionDeletingId(null);
     setExecutionClearingHistory(false);
     setExecutionError(null);
+    setActiveWorkflow(null);
+    setWorkflowHistory([]);
+    setWorkflowDeletingId(null);
+    setWorkflowClearingHistory(false);
+    setWorkflowError(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -436,6 +469,21 @@ export function App() {
     }
   }, []);
 
+  const loadWorkflows = useCallback(async (signal?: AbortSignal) => {
+    setWorkflowHistoryLoading(true);
+    try {
+      const data = await fetchWorkflows({ limit: 30 }, signal);
+      setWorkflowHistory(data.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setWorkflowError(err instanceof Error ? err.message : "Failed to load workflow history");
+    } finally {
+      setWorkflowHistoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -444,8 +492,9 @@ export function App() {
     void loadPlanHistory(controller.signal);
     void loadResearchHistory(controller.signal);
     void loadExecutions(controller.signal);
+    void loadWorkflows(controller.signal);
     return () => controller.abort();
-  }, [currentUser, loadPlanHistory, loadResearchHistory, loadExecutions]);
+  }, [currentUser, loadPlanHistory, loadResearchHistory, loadExecutions, loadWorkflows]);
 
   const refreshWorkspace = useCallback(async () => {
     await Promise.all([
@@ -455,6 +504,7 @@ export function App() {
       loadPlanHistory(),
       loadResearchHistory(),
       loadExecutions(),
+      loadWorkflows(),
     ]);
   }, [
     loadStats,
@@ -464,6 +514,7 @@ export function App() {
     loadPlanHistory,
     loadResearchHistory,
     loadExecutions,
+    loadWorkflows,
   ]);
 
   const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
@@ -832,6 +883,156 @@ export function App() {
     }
   };
 
+  const handleStartWorkflow = async (payload: WorkflowStartPayload) => {
+    setWorkflowStarting(true);
+    setWorkflowError(null);
+    try {
+      const created = await startWorkflow(payload);
+      setActiveWorkflow(created);
+      await refreshWorkspace();
+      notify(
+        created.workflow_status === "FAILED" ? "error" : "success",
+        created.workflow_status === "AWAITING_APPROVAL"
+          ? "Workflow paused at Human Approval checkpoint. Review and approve to continue."
+          : `Workflow status: ${created.workflow_status}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to start workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowStarting(false);
+    }
+  };
+
+  const handleSelectWorkflow = async (workflowId: string) => {
+    setWorkflowError(null);
+    try {
+      const loaded = await fetchWorkflow(workflowId);
+      setActiveWorkflow(loaded);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to load workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    }
+  };
+
+  const handleApproveWorkflow = async (
+    workflowId: string,
+    payload?: WorkflowApprovePayload
+  ) => {
+    setWorkflowApproving(true);
+    setWorkflowError(null);
+    try {
+      const approved = await approveWorkflow(workflowId, payload);
+      setActiveWorkflow(approved);
+      await refreshWorkspace();
+      notify("success", "Workflow plan approved! Click Resume Execution to run tasks.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to approve workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowApproving(false);
+    }
+  };
+
+  const handleRejectWorkflow = async (workflowId: string, reason?: string) => {
+    setWorkflowRejecting(true);
+    setWorkflowError(null);
+    try {
+      const rejected = await rejectWorkflow(workflowId, reason);
+      setActiveWorkflow(rejected);
+      await refreshWorkspace();
+      notify("success", "Workflow rejected safely without executing tasks.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to reject workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowRejecting(false);
+    }
+  };
+
+  const handleResumeWorkflow = async (workflowId: string) => {
+    setWorkflowResuming(true);
+    setWorkflowError(null);
+    try {
+      const resumed = await resumeWorkflow(workflowId);
+      setActiveWorkflow(resumed);
+      await refreshWorkspace();
+      notify(
+        resumed.workflow_status === "FAILED" ? "error" : "success",
+        `Workflow finished with status ${resumed.workflow_status}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to resume workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowResuming(false);
+    }
+  };
+
+  const handleCancelWorkflow = async (workflowId: string) => {
+    setWorkflowCancelling(true);
+    setWorkflowError(null);
+    try {
+      const cancelled = await cancelWorkflow(workflowId);
+      setActiveWorkflow(cancelled);
+      await refreshWorkspace();
+      notify("success", "Workflow cancelled cleanly.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to cancel workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowCancelling(false);
+    }
+  };
+
+  const handleDeleteWorkflow = async (workflowId: string) => {
+    setWorkflowDeletingId(workflowId);
+    setWorkflowError(null);
+    try {
+      await deleteWorkflow(workflowId);
+      setActiveWorkflow((prev) => (prev?.id === workflowId ? null : prev));
+      await loadWorkflows();
+      notify("success", "Workflow history entry deleted.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to delete workflow.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowDeletingId(null);
+    }
+  };
+
+  const handleClearWorkflowHistory = async () => {
+    setWorkflowClearingHistory(true);
+    setWorkflowError(null);
+    try {
+      const result = await clearWorkflowHistory();
+      setActiveWorkflow((prev) =>
+        prev &&
+        (prev.workflow_status === "COMPLETED" ||
+          prev.workflow_status === "FAILED" ||
+          prev.workflow_status === "REJECTED" ||
+          prev.workflow_status === "CANCELLED")
+          ? null
+          : prev
+      );
+      await loadWorkflows();
+      notify("success", result.detail);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to clear workflow history.";
+      setWorkflowError(message);
+      notify("error", message);
+    } finally {
+      setWorkflowClearingHistory(false);
+    }
+  };
+
   const handleAuthenticated = async (user: User) => {
     setAuthBanner(null);
     setCurrentUser(user);
@@ -1030,6 +1231,7 @@ export function App() {
                   { id: "research", label: "Research" },
                   { id: "planner", label: "Planner" },
                   { id: "executions", label: "Executions" },
+                  { id: "workflows", label: "Workflows" },
                 ] as const
               ).map((item) => (
                 <button
@@ -1298,11 +1500,40 @@ export function App() {
             onClearHistory={handleClearExecutionHistory}
           />
         )}
+
+        {activeTab === "workflows" && (
+          <OrchestrationView
+            activeWorkflow={activeWorkflow}
+            history={workflowHistory}
+            historyLoading={workflowHistoryLoading}
+            starting={workflowStarting}
+            approving={workflowApproving}
+            rejecting={workflowRejecting}
+            resuming={workflowResuming}
+            cancelling={workflowCancelling}
+            deletingWorkflowId={workflowDeletingId}
+            clearingHistory={workflowClearingHistory}
+            error={workflowError}
+            onStartWorkflow={handleStartWorkflow}
+            onSelectWorkflow={handleSelectWorkflow}
+            onApproveWorkflow={handleApproveWorkflow}
+            onRejectWorkflow={handleRejectWorkflow}
+            onResumeWorkflow={handleResumeWorkflow}
+            onCancelWorkflow={handleCancelWorkflow}
+            onDeleteWorkflow={handleDeleteWorkflow}
+            onClearHistory={handleClearWorkflowHistory}
+            onOpenApprovedProject={(projectId) => {
+              setSelectedProjectId(projectId);
+              setTaskOffset(0);
+              setActiveTab("tasks");
+            }}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 6B Research, Planner & Execution Workspace
+        AgentFlow • Phase 7 LangGraph Multi-Agent Orchestration Workspace
       </footer>
 
       {/* Modals */}

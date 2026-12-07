@@ -525,3 +525,108 @@ export interface ExecutionHistoryClearResponse {
   skipped_active_count: number;
   detail: string;
 }
+
+export type WorkflowStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "AWAITING_APPROVAL"
+  | "APPROVED"
+  | "REJECTED"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+export interface WorkflowStageEntry {
+  stage: string;
+  status: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface WorkflowMessageEntry {
+  stage: string;
+  role: string;
+  content: string;
+  timestamp: string;
+}
+
+export interface WorkflowRunSummary {
+  id: string;
+  owner_id: string;
+  original_goal: string;
+  current_stage: string;
+  workflow_status: WorkflowStatus;
+  research_report_id: string | null;
+  planning_session_id: string | null;
+  execution_session_id: string | null;
+  approved_project_id: string | null;
+  human_approval_required: boolean;
+  approval_decision: string | null;
+  retry_count: number;
+  max_retries: number;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowRun {
+  id: string;
+  owner_id: string;
+  original_goal: string;
+  constraints: string | null;
+  preferred_tech_stack: string | null;
+  max_tasks: number;
+  granted_permissions: string[];
+  current_stage: string;
+  workflow_status: WorkflowStatus;
+  research_report_id: string | null;
+  planning_session_id: string | null;
+  execution_session_id: string | null;
+  approved_project_id: string | null;
+  human_approval_required: boolean;
+  approval_decision: string | null;
+  rejection_reason: string | null;
+  cancel_requested: boolean;
+  retry_count: number;
+  max_retries: number;
+  research_summary: Record<string, unknown> | null;
+  plan_summary: Record<string, unknown> | null;
+  execution_summary: Record<string, unknown> | null;
+  messages: WorkflowMessageEntry[];
+  errors: string[];
+  stage_history: WorkflowStageEntry[];
+  final_result: Record<string, unknown>;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowListResponse {
+  items: WorkflowRunSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface WorkflowStartPayload {
+  goal: string;
+  constraints?: string | null;
+  preferred_tech_stack?: string | null;
+  max_tasks?: number;
+  max_retries?: number;
+  granted_permissions?: ToolPermission[];
+}
+
+export interface WorkflowApprovePayload {
+  project_name?: string;
+  project_description?: string;
+  resume_immediately?: boolean;
+}
+
+export interface WorkflowHistoryClearResponse {
+  deleted_count: number;
+  skipped_active_count: number;
+  detail: string;
+}

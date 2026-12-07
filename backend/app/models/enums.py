@@ -65,6 +65,19 @@ class ExecutionStatus(str, Enum):
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
 
 
+class WorkflowStatus(str, Enum):
+    """Lifecycle status of a Phase 7 LangGraph Multi-Agent Workflow."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

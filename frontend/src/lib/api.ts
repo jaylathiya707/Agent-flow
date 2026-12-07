@@ -33,6 +33,12 @@ import type {
   TaskUpdatePayload,
   TokenResponse,
   User,
+  WorkflowApprovePayload,
+  WorkflowHistoryClearResponse,
+  WorkflowListResponse,
+  WorkflowRun,
+  WorkflowStartPayload,
+  WorkflowStatus,
 } from "../types/api";
 
 export type { HealthResponse } from "../types/api";
@@ -535,6 +541,82 @@ export async function deleteExecution(executionId: string): Promise<void> {
 
 export async function clearExecutionHistory(): Promise<ExecutionHistoryClearResponse> {
   return apiRequest<ExecutionHistoryClearResponse>("/api/executions", {
+    method: "DELETE",
+  });
+}
+
+export async function startWorkflow(
+  payload: WorkflowStartPayload
+): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>("/api/orchestration/start", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchWorkflows(
+  params: { status?: WorkflowStatus | ""; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<WorkflowListResponse> {
+  return apiRequest<WorkflowListResponse>(
+    "/api/orchestration",
+    { method: "GET", signal },
+    {
+      status: params.status,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchWorkflow(
+  workflowId: string,
+  signal?: AbortSignal
+): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>(`/api/orchestration/${workflowId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function approveWorkflow(
+  workflowId: string,
+  payload?: WorkflowApprovePayload
+): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>(`/api/orchestration/${workflowId}/approve`, {
+    method: "POST",
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+}
+
+export async function rejectWorkflow(
+  workflowId: string,
+  reason?: string
+): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>(`/api/orchestration/${workflowId}/reject`, {
+    method: "POST",
+    body: reason ? JSON.stringify({ reason }) : undefined,
+  });
+}
+
+export async function resumeWorkflow(workflowId: string): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>(`/api/orchestration/${workflowId}/resume`, {
+    method: "POST",
+  });
+}
+
+export async function cancelWorkflow(workflowId: string): Promise<WorkflowRun> {
+  return apiRequest<WorkflowRun>(`/api/orchestration/${workflowId}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function deleteWorkflow(workflowId: string): Promise<void> {
+  return apiRequest<void>(`/api/orchestration/${workflowId}`, { method: "DELETE" });
+}
+
+export async function clearWorkflowHistory(): Promise<WorkflowHistoryClearResponse> {
+  return apiRequest<WorkflowHistoryClearResponse>("/api/orchestration", {
     method: "DELETE",
   });
 }

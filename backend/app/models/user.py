@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from app.models.refresh_session import RefreshSession
     from app.models.research import ResearchReport
     from app.models.task import Task
+    from app.models.user import User
+    from app.models.workflow import WorkflowRun
 
 
 class User(Base, TimestampMixin):
@@ -68,6 +70,10 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     execution_sessions: Mapped[list["ExecutionSession"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    workflow_runs: Mapped[list["WorkflowRun"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
     )
