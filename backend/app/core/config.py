@@ -149,6 +149,22 @@ class Settings(BaseSettings):
     execution_max_file_bytes: int = 65536
     execution_default_max_retries: int = 3
 
+    # RAG & Long-Term Memory settings (Phase 8; never hardcode paid API keys)
+    embedding_provider: str = "none"
+    embedding_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTFLOW_EMBEDDING_API_KEY", "EMBEDDING_API_KEY"),
+    )
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dimensions: int = 1536
+    embedding_timeout_seconds: float = 20.0
+    rag_storage_dir: str | None = None
+    rag_max_file_bytes: int = 10 * 1024 * 1024
+    rag_chunk_size: int = 1000
+    rag_chunk_overlap: int = 150
+    rag_default_top_k: int = 5
+
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
         env_file_encoding="utf-8",

@@ -20,6 +20,9 @@ class WorkflowStartRequest(BaseModel):
     preferred_tech_stack: str | None = Field(default=None, max_length=255)
     max_tasks: int = Field(default=10, ge=1, le=30)
     max_retries: int = Field(default=2, ge=0, le=5)
+    project_id: uuid.UUID | None = None
+    use_rag: bool = True
+    save_workflow_memory: bool = True
     granted_permissions: list[ToolPermissionLiteral] = Field(
         default_factory=lambda: ["COMPUTE", "TRANSFORM", "READ"]
     )

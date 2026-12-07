@@ -19,6 +19,8 @@ class ResearchGenerateRequest(BaseModel):
     goal: str = Field(..., min_length=10, max_length=2000)
     constraints: str | None = Field(default=None, max_length=1000)
     preferred_tech_stack: str | None = Field(default=None, max_length=255)
+    project_id: uuid.UUID | None = None
+    use_rag: bool = True
 
     @field_validator("goal")
     @classmethod

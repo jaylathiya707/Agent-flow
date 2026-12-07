@@ -10,6 +10,7 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.execution import ExecutionSession
+    from app.models.memory import AgentMemory, KnowledgeDocument
     from app.models.planner import PlanningSession
     from app.models.project import Project
     from app.models.refresh_session import RefreshSession
@@ -74,6 +75,14 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     workflow_runs: Mapped[list["WorkflowRun"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    knowledge_documents: Mapped[list["KnowledgeDocument"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    agent_memories: Mapped[list["AgentMemory"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
     )

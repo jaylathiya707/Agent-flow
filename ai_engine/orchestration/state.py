@@ -41,6 +41,9 @@ class OrchestrationState(TypedDict, total=False):
     constraints: str | None
     preferred_tech_stack: str | None
     max_tasks: int
+    project_id: str | None
+    use_rag: bool
+    save_workflow_memory: bool
     granted_permissions: list[str]
     task_overrides: list[dict[str, Any]]
 

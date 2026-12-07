@@ -1,4 +1,7 @@
 import type {
+  AgentMemoryCreatePayload,
+  AgentMemoryItem,
+  AgentMemoryListResponse,
   DashboardStats,
   DatabaseHealthResponse,
   ExecutionEventsResponse,
@@ -9,7 +12,12 @@ import type {
   ExecutionStartPayload,
   ExecutionStatus,
   HealthResponse,
+  KnowledgeDocumentDetail,
+  KnowledgeDocumentListResponse,
   LoginPayload,
+  MemoryCapabilities,
+  MemoryScope,
+  MemorySearchResponse,
   PlanApprovePayload,
   PlanApproveResponse,
   PlanStatus,
@@ -22,6 +30,7 @@ import type {
   ProjectCreatePayload,
   ProjectListResponse,
   ProjectUpdatePayload,
+  RAGRetrieveResponse,
   RegisterPayload,
   ResearchGeneratePayload,
   ResearchHistoryResponse,
@@ -144,7 +153,7 @@ async function apiRequest<T>(
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("Accept", "application/json");
-  if (options.body && !headers.has("Content-Type")) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (config.auth !== false && inMemoryAccessToken) {
@@ -618,5 +627,126 @@ export async function deleteWorkflow(workflowId: string): Promise<void> {
 export async function clearWorkflowHistory(): Promise<WorkflowHistoryClearResponse> {
   return apiRequest<WorkflowHistoryClearResponse>("/api/orchestration", {
     method: "DELETE",
+  });
+}
+
+export async function fetchMemoryCapabilities(
+  signal?: AbortSignal
+): Promise<MemoryCapabilities> {
+  return apiRequest<MemoryCapabilities>("/api/memory/capabilities", {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function uploadKnowledgeDocument(payload: {
+  file: File;
+  title?: string;
+  project_id?: string | null;
+}): Promise<KnowledgeDocumentDetail> {
+  const form = new FormData();
+  form.append("file", payload.file);
+  if (payload.title && payload.title.trim()) {
+    form.append("title", payload.title.trim());
+  }
+  if (payload.project_id) {
+    form.append("project_id", payload.project_id);
+  }
+  return apiRequest<KnowledgeDocumentDetail>("/api/memory/documents", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export async function fetchKnowledgeDocuments(
+  params: { project_id?: string; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<KnowledgeDocumentListResponse> {
+  return apiRequest<KnowledgeDocumentListResponse>(
+    "/api/memory/documents",
+    { method: "GET", signal },
+    {
+      project_id: params.project_id,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchKnowledgeDocumentDetail(
+  documentId: string,
+  signal?: AbortSignal
+): Promise<KnowledgeDocumentDetail> {
+  return apiRequest<KnowledgeDocumentDetail>(`/api/memory/documents/${documentId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function deleteKnowledgeDocument(documentId: string): Promise<void> {
+  await apiRequest<unknown>(`/api/memory/documents/${documentId}`, { method: "DELETE" });
+}
+
+export async function retrieveKnowledgeContext(payload: {
+  query: string;
+  project_id?: string | null;
+  top_k?: number;
+  include_memories?: boolean;
+  strict_project_scope?: boolean;
+}): Promise<RAGRetrieveResponse> {
+  return apiRequest<RAGRetrieveResponse>("/api/memory/retrieve", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchMemories(
+  params: { project_id?: string; scope?: MemoryScope | ""; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<AgentMemoryListResponse> {
+  return apiRequest<AgentMemoryListResponse>(
+    "/api/memory/memories",
+    { method: "GET", signal },
+    {
+      project_id: params.project_id,
+      scope: params.scope,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function createMemoryEntry(
+  payload: AgentMemoryCreatePayload
+): Promise<AgentMemoryItem> {
+  return apiRequest<AgentMemoryItem>("/api/memory/memories", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateMemoryEntry(
+  memoryId: string,
+  payload: Partial<AgentMemoryCreatePayload>
+): Promise<AgentMemoryItem> {
+  return apiRequest<AgentMemoryItem>(`/api/memory/memories/${memoryId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteMemoryEntry(memoryId: string): Promise<void> {
+  await apiRequest<unknown>(`/api/memory/memories/${memoryId}`, { method: "DELETE" });
+}
+
+export async function searchMemories(payload: {
+  query: string;
+  project_id?: string | null;
+  scope?: MemoryScope | null;
+  top_k?: number;
+}): Promise<MemorySearchResponse> {
+  return apiRequest<MemorySearchResponse>("/api/memory/memories/search", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }

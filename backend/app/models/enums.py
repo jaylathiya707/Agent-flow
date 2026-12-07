@@ -78,6 +78,22 @@ class WorkflowStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class DocumentStatus(str, Enum):
+    """Ingestion lifecycle status of a Phase 8 RAG KnowledgeDocument."""
+
+    PENDING = "PENDING"
+    INDEXED = "INDEXED"
+    FAILED = "FAILED"
+
+
+class MemoryScope(str, Enum):
+    """Ownership scope of a Phase 8 long-term AgentMemory entry."""
+
+    USER = "USER"
+    PROJECT = "PROJECT"
+    WORKFLOW = "WORKFLOW"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

@@ -253,3 +253,23 @@ Delete one owned terminal workflow (`COMPLETED`, `FAILED`, `REJECTED`, `CANCELLE
 
 ### `DELETE /api/orchestration`
 Clear all eligible terminal workflows and their LangGraph checkpoints belonging to the current user (`200 OK`, returning `{"deleted_count": <int>, "skipped_active_count": <int>, "detail": "<str>"}`), preserving active/awaiting-approval workflows and other users' history.
+
+## RAG Knowledge Base & Long-Term Memory Endpoints (Phase 8, Authenticated)
+
+### `GET /api/memory/capabilities`
+Report live PostgreSQL `pgvector` availability and embedding engine status (`semantic_available`, `is_test_embedding`, honest lexical-fallback notice).
+
+### `POST /api/memory/documents`
+Multipart upload (`file`, optional `title`, `project_id`, `chunk_size`, `chunk_overlap`) for `.txt`, `.md`/`.markdown`, and `.pdf` documents (`201 Created`, `422` for unsupported formats/empty files/secret leaks, `413` oversized). Extracts text, chunks with page/section metadata, generates embeddings only when configured, and persists document + chunk rows transactionally.
+
+### `GET /api/memory/documents` & `GET /api/memory/documents/{document_id}`
+List owned documents (optionally scoped by `project_id` / `status`) or inspect full chunk details (`403` wrong owner, `404` missing).
+
+### `DELETE /api/memory/documents/{document_id}`
+Delete an owned document, cascade-delete its `document_chunks`, and remove its stored file from workspace storage (`200 OK`).
+
+### `POST /api/memory/retrieve`
+Retrieve grounded knowledge chunks, verified source citations, and long-term memories scoped strictly to the authenticated user (and requested `project_id` when `strict_project_scope=true`).
+
+### `POST /api/memory/memories`, `GET /api/memory/memories`, `PATCH /api/memory/memories/{memory_id}`, `DELETE /api/memory/memories/{memory_id}`, `POST /api/memory/memories/search`
+Full secret-guarded CRUD and search for `USER`, `PROJECT`, and `WORKFLOW` long-term memories with strict owner and project isolation.

@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ai_engine.memory import format_rag_context_prompt  # noqa: E402
 from ai_engine.planner import ResearchContextInput, build_llm_provider  # noqa: E402
 from ai_engine.research import (  # noqa: E402
     DevelopmentApproach,
@@ -25,6 +26,7 @@ from ai_engine.research import (  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 from app.models.enums import ResearchValidationStatus  # noqa: E402
 from app.models.research import ResearchReport  # noqa: E402
+from app.schemas.memory import RAGRetrieveRequest  # noqa: E402
 from app.schemas.research import (  # noqa: E402
     ResearchGenerateRequest,
     ResearchHistoryResponse,
@@ -36,6 +38,7 @@ from app.services.exceptions import (  # noqa: E402
     ResourceNotFoundError,
     ServiceDatabaseError,
 )
+from app.services import memory_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -151,12 +154,29 @@ def generate_and_save_research(
 ) -> ResearchReportRead:
     """Generate a validated research report and persist it for the authenticated user."""
     settings = get_settings()
+    rag_context_text: str | None = None
+    if payload.use_rag:
+        packet = memory_service.retrieve_rag_context(
+            db,
+            owner_id=owner_id,
+            payload=RAGRetrieveRequest(
+                query=payload.goal,
+                project_id=payload.project_id,
+                top_k=settings.rag_default_top_k,
+                include_memories=True,
+                strict_project_scope=(payload.project_id is not None),
+            ),
+        )
+        formatted = format_rag_context_prompt(packet)
+        rag_context_text = formatted or None
+
     research_agent = agent or _build_default_research_agent()
     result = research_agent.generate_research(
         payload.goal,
         constraints=payload.constraints,
         preferred_tech_stack=payload.preferred_tech_stack,
         timeout_seconds=settings.llm_timeout_seconds,
+        rag_context=rag_context_text,
     )
     report_data = result.report
 

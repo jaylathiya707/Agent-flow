@@ -63,6 +63,7 @@ class ResearchAgent:
         constraints: str | None,
         preferred_tech_stack: str | None,
         fallback_reason: str | None,
+        rag_context: str | None = None,
     ) -> ResearchGenerationResult:
         cleaned_goal = " ".join(goal.strip().split())
         domain_analysis = self._domain_analyzer.analyze(cleaned_goal)
@@ -82,6 +83,18 @@ class ResearchAgent:
             domain_analysis=domain_analysis,
             req_analysis=req_analysis,
         )
+
+        planner_hints = list(risk_analysis.planner_hints)
+        assumptions = list(req_analysis.assumptions)
+        if rag_context and rag_context.strip():
+            preview_lines = [ln.strip() for ln in rag_context.splitlines() if ln.strip()][:5]
+            planner_hints.append(
+                "Incorporate grounded workspace RAG/memory references: "
+                + " | ".join(preview_lines)[:380]
+            )
+            assumptions.append(
+                "Research brief incorporated retrieved workspace knowledge/memory context."
+            )
 
         title_base = cleaned_goal.rstrip(".")
         if len(title_base) > 85:
@@ -111,9 +124,9 @@ class ResearchAgent:
             implementation_challenges=risk_analysis.implementation_challenges,
             technical_risks=risk_analysis.technical_risks,
             development_approach=risk_analysis.development_approach,
-            assumptions=req_analysis.assumptions,
+            assumptions=assumptions,
             missing_information=req_analysis.missing_information,
-            planner_hints=risk_analysis.planner_hints,
+            planner_hints=planner_hints,
             knowledge_basis_note=FALLBACK_KNOWLEDGE_NOTE,
         )
 
@@ -140,6 +153,7 @@ class ResearchAgent:
         constraints: str | None = None,
         preferred_tech_stack: str | None = None,
         timeout_seconds: float = 20.0,
+        rag_context: str | None = None,
     ) -> ResearchGenerationResult:
         """Analyze a project goal and produce a validated ResearchGenerationResult."""
         cleaned_goal = " ".join(goal.strip().split())
@@ -153,6 +167,12 @@ class ResearchAgent:
                 f"Constraints: {constraints or 'None specified'}\n"
                 f"Preferred Technology Stack: {preferred_tech_stack or 'None specified'}\n"
             )
+            if rag_context and rag_context.strip():
+                user_prompt += (
+                    "\nGrounded Workspace Knowledge & Memories "
+                    "(cite ONLY these documents/memories if referenced; never invent external URLs):\n"
+                    f"{rag_context.strip()}\n"
+                )
             try:
                 raw_llm_report = self._llm_provider.generate_structured_json(
                     system_prompt=_RESEARCH_SYSTEM_PROMPT,
@@ -194,6 +214,7 @@ class ResearchAgent:
             constraints=constraints,
             preferred_tech_stack=preferred_tech_stack,
             fallback_reason=fallback_reason,
+            rag_context=rag_context,
         )
 
     @staticmethod

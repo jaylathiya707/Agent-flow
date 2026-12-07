@@ -1,13 +1,26 @@
 """LangGraph node implementations integrating Research, Planner, HITL, Execution, and Verification."""
 
 from datetime import datetime, timezone
-from typing import Any, Protocol
+import inspect
+from typing import Any, Callable, Protocol
 
 from langgraph.types import interrupt
 
 from ai_engine.orchestration.state import OrchestrationState
 
 _ALLOWED_PERMISSIONS: frozenset[str] = frozenset({"COMPUTE", "TRANSFORM", "READ", "WRITE"})
+
+
+def _filter_supported_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass optional Phase 8 args only when target adapter accepts them."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
 
 
 class OrchestrationServiceAdapter(Protocol):
@@ -166,16 +179,24 @@ class OrchestrationNodes:
         goal = str(state["original_goal"])
         constraints = state.get("constraints")
         preferred_stack = state.get("preferred_tech_stack")
+        project_id = state.get("project_id")
+        use_rag = bool(state.get("use_rag", True))
 
         last_err: str | None = None
         for attempt in range(2):
             try:
-                report = self._services.run_research(
-                    owner_id=owner_id,
-                    goal=goal,
-                    constraints=constraints,
-                    preferred_tech_stack=preferred_stack,
+                research_kwargs = _filter_supported_kwargs(
+                    self._services.run_research,
+                    {
+                        "owner_id": owner_id,
+                        "goal": goal,
+                        "constraints": constraints,
+                        "preferred_tech_stack": preferred_stack,
+                        "project_id": project_id,
+                        "use_rag": use_rag,
+                    },
                 )
+                report = self._services.run_research(**research_kwargs)
                 summary = {
                     "id": str(report["id"]),
                     "report_title": report["report_title"],
@@ -229,16 +250,24 @@ class OrchestrationNodes:
         preferred_stack = state.get("preferred_tech_stack")
         max_tasks = int(state.get("max_tasks", 10))
         research_id = state.get("research_report_id")
+        project_id = state.get("project_id")
+        use_rag = bool(state.get("use_rag", True))
 
         try:
-            plan = self._services.run_planner(
-                owner_id=owner_id,
-                goal=goal,
-                constraints=constraints,
-                preferred_tech_stack=preferred_stack,
-                max_tasks=max_tasks,
-                research_report_id=research_id,
+            planner_kwargs = _filter_supported_kwargs(
+                self._services.run_planner,
+                {
+                    "owner_id": owner_id,
+                    "goal": goal,
+                    "constraints": constraints,
+                    "preferred_tech_stack": preferred_stack,
+                    "max_tasks": max_tasks,
+                    "research_report_id": research_id,
+                    "project_id": project_id,
+                    "use_rag": use_rag,
+                },
             )
+            plan = self._services.run_planner(**planner_kwargs)
             summary = {
                 "id": str(plan["id"]),
                 "plan_title": plan["plan_title"],

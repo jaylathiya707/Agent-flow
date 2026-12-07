@@ -26,6 +26,8 @@ class PlannerGenerateRequest(BaseModel):
     max_tasks: int = Field(default=12, ge=1, le=30)
     research_report_id: uuid.UUID | None = None
     research_context: ResearchContextInput | None = None
+    project_id: uuid.UUID | None = None
+    use_rag: bool = True
 
     @field_validator("goal")
     @classmethod

@@ -3,6 +3,7 @@ import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
 import { ExecutionView } from "./components/ExecutionView";
+import { KnowledgeBaseView } from "./components/KnowledgeBaseView";
 import { OrchestrationView } from "./components/OrchestrationView";
 import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
@@ -19,9 +20,12 @@ import {
   clearExecutionHistory,
   clearPlanHistory,
   clearWorkflowHistory,
+  createMemoryEntry,
   createProject,
   createTask,
   deleteExecution,
+  deleteKnowledgeDocument,
+  deleteMemoryEntry,
   deletePlan,
   deleteProject,
   deleteResearchReport,
@@ -34,6 +38,10 @@ import {
   fetchExecutionSession,
   fetchExecutions,
   fetchHealthStatus,
+  fetchKnowledgeDocumentDetail,
+  fetchKnowledgeDocuments,
+  fetchMemories,
+  fetchMemoryCapabilities,
   fetchPlanningHistory,
   fetchPlanningSession,
   fetchProjects,
@@ -49,15 +57,20 @@ import {
   rejectPlan,
   rejectWorkflow,
   resumeWorkflow,
+  retrieveKnowledgeContext,
   retryExecution,
   setSessionExpiredHandler,
   startExecution,
   startWorkflow,
+  updateMemoryEntry,
   updateProject,
   updateTask,
+  uploadKnowledgeDocument,
   validatePlan,
 } from "./lib/api";
 import type {
+  AgentMemoryCreatePayload,
+  AgentMemoryItem,
   DashboardStats,
   DatabaseHealthResponse,
   ExecutionRetryPayload,
@@ -65,6 +78,9 @@ import type {
   ExecutionSessionSummary,
   ExecutionStartPayload,
   HealthResponse,
+  KnowledgeDocumentDetail,
+  KnowledgeDocumentSummary,
+  MemoryCapabilities,
   PlanApprovePayload,
   PlanValidationReport,
   PlannerGeneratePayload,
@@ -74,6 +90,7 @@ import type {
   Project,
   ProjectCreatePayload,
   ProjectUpdatePayload,
+  RAGRetrieveResponse,
   ResearchGeneratePayload,
   ResearchReport,
   ResearchReportSummary,
@@ -96,7 +113,8 @@ type ActiveTab =
   | "research"
   | "planner"
   | "executions"
-  | "workflows";
+  | "workflows"
+  | "knowledge";
 
 interface NotificationState {
   type: "success" | "error";
@@ -209,6 +227,22 @@ export function App() {
   const [workflowClearingHistory, setWorkflowClearingHistory] = useState(false);
   const [workflowError, setWorkflowError] = useState<string | null>(null);
 
+  // Phase 8 RAG & Long-Term Memory state
+  const [memoryCapabilities, setMemoryCapabilities] = useState<MemoryCapabilities | null>(null);
+  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDocumentSummary[]>([]);
+  const [knowledgeDocsLoading, setKnowledgeDocsLoading] = useState(false);
+  const [selectedKnowledgeDoc, setSelectedKnowledgeDoc] =
+    useState<KnowledgeDocumentDetail | null>(null);
+  const [agentMemories, setAgentMemories] = useState<AgentMemoryItem[]>([]);
+  const [agentMemoriesLoading, setAgentMemoriesLoading] = useState(false);
+  const [ragRetrieveResult, setRagRetrieveResult] = useState<RAGRetrieveResponse | null>(null);
+  const [knowledgeUploading, setKnowledgeUploading] = useState(false);
+  const [knowledgeRetrieving, setKnowledgeRetrieving] = useState(false);
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
+  const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -244,6 +278,14 @@ export function App() {
     setWorkflowDeletingId(null);
     setWorkflowClearingHistory(false);
     setWorkflowError(null);
+    setMemoryCapabilities(null);
+    setKnowledgeDocs([]);
+    setSelectedKnowledgeDoc(null);
+    setAgentMemories([]);
+    setRagRetrieveResult(null);
+    setDeletingDocId(null);
+    setDeletingMemoryId(null);
+    setKnowledgeError(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -484,6 +526,31 @@ export function App() {
     }
   }, []);
 
+  const loadKnowledgeWorkspace = useCallback(async (signal?: AbortSignal) => {
+    setKnowledgeDocsLoading(true);
+    setAgentMemoriesLoading(true);
+    try {
+      const [caps, docs, mems] = await Promise.all([
+        fetchMemoryCapabilities(signal),
+        fetchKnowledgeDocuments({ limit: 50 }, signal),
+        fetchMemories({ limit: 50 }, signal),
+      ]);
+      setMemoryCapabilities(caps);
+      setKnowledgeDocs(docs.items);
+      setAgentMemories(mems.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setKnowledgeError(
+        err instanceof Error ? err.message : "Failed to load knowledge & memory workspace"
+      );
+    } finally {
+      setKnowledgeDocsLoading(false);
+      setAgentMemoriesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -493,8 +560,16 @@ export function App() {
     void loadResearchHistory(controller.signal);
     void loadExecutions(controller.signal);
     void loadWorkflows(controller.signal);
+    void loadKnowledgeWorkspace(controller.signal);
     return () => controller.abort();
-  }, [currentUser, loadPlanHistory, loadResearchHistory, loadExecutions, loadWorkflows]);
+  }, [
+    currentUser,
+    loadPlanHistory,
+    loadResearchHistory,
+    loadExecutions,
+    loadWorkflows,
+    loadKnowledgeWorkspace,
+  ]);
 
   const refreshWorkspace = useCallback(async () => {
     await Promise.all([
@@ -505,6 +580,7 @@ export function App() {
       loadResearchHistory(),
       loadExecutions(),
       loadWorkflows(),
+      loadKnowledgeWorkspace(),
     ]);
   }, [
     loadStats,
@@ -515,6 +591,7 @@ export function App() {
     loadResearchHistory,
     loadExecutions,
     loadWorkflows,
+    loadKnowledgeWorkspace,
   ]);
 
   const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
@@ -1173,6 +1250,124 @@ export function App() {
     }
   };
 
+  const handleUploadKnowledgeDocument = async (payload: {
+    file: File;
+    title?: string;
+    project_id?: string | null;
+  }) => {
+    setKnowledgeUploading(true);
+    setKnowledgeError(null);
+    try {
+      const detail = await uploadKnowledgeDocument(payload);
+      setSelectedKnowledgeDoc(detail);
+      await loadKnowledgeWorkspace();
+      notify(
+        "success",
+        `Indexed "${detail.title}" into ${detail.chunk_count} searchable chunk(s).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to upload document.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    } finally {
+      setKnowledgeUploading(false);
+    }
+  };
+
+  const handleSelectKnowledgeDocument = async (documentId: string) => {
+    setKnowledgeError(null);
+    try {
+      const detail = await fetchKnowledgeDocumentDetail(documentId);
+      setSelectedKnowledgeDoc(detail);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load document chunks.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    }
+  };
+
+  const handleDeleteKnowledgeDocument = async (documentId: string) => {
+    setDeletingDocId(documentId);
+    setKnowledgeError(null);
+    try {
+      await deleteKnowledgeDocument(documentId);
+      setKnowledgeDocs((prev) => prev.filter((d) => d.id !== documentId));
+      setSelectedKnowledgeDoc((prev) => (prev?.id === documentId ? null : prev));
+      notify("success", "Deleted knowledge document and indexed chunks.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete document.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    } finally {
+      setDeletingDocId(null);
+    }
+  };
+
+  const handleRetrieveKnowledge = async (payload: {
+    query: string;
+    project_id?: string | null;
+    top_k?: number;
+    include_memories?: boolean;
+  }) => {
+    setKnowledgeRetrieving(true);
+    setKnowledgeError(null);
+    try {
+      const result = await retrieveKnowledgeContext(payload);
+      setRagRetrieveResult(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Knowledge retrieval failed.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    } finally {
+      setKnowledgeRetrieving(false);
+    }
+  };
+
+  const handleCreateMemoryEntry = async (payload: AgentMemoryCreatePayload) => {
+    setMemorySaving(true);
+    setKnowledgeError(null);
+    try {
+      const created = await createMemoryEntry(payload);
+      setAgentMemories((prev) => [created, ...prev]);
+      notify("success", `Saved long-term memory "${created.title}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save memory.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    } finally {
+      setMemorySaving(false);
+    }
+  };
+
+  const handleTogglePinMemoryEntry = async (memory: AgentMemoryItem) => {
+    setKnowledgeError(null);
+    try {
+      const updated = await updateMemoryEntry(memory.id, { is_pinned: !memory.is_pinned });
+      setAgentMemories((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      notify("success", updated.is_pinned ? "Pinned memory for agent recall." : "Unpinned memory.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update memory.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    }
+  };
+
+  const handleDeleteMemoryEntry = async (memoryId: string) => {
+    setDeletingMemoryId(memoryId);
+    setKnowledgeError(null);
+    try {
+      await deleteMemoryEntry(memoryId);
+      setAgentMemories((prev) => prev.filter((m) => m.id !== memoryId));
+      notify("success", "Deleted long-term memory entry.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete memory.";
+      setKnowledgeError(msg);
+      notify("error", msg);
+    } finally {
+      setDeletingMemoryId(null);
+    }
+  };
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center px-4">
@@ -1232,6 +1427,7 @@ export function App() {
                   { id: "planner", label: "Planner" },
                   { id: "executions", label: "Executions" },
                   { id: "workflows", label: "Workflows" },
+                  { id: "knowledge", label: "Knowledge & Memory" },
                 ] as const
               ).map((item) => (
                 <button
@@ -1529,11 +1725,38 @@ export function App() {
             }}
           />
         )}
+
+        {activeTab === "knowledge" && (
+          <KnowledgeBaseView
+            capabilities={memoryCapabilities}
+            projects={projects}
+            documents={knowledgeDocs}
+            documentsLoading={knowledgeDocsLoading}
+            selectedDocument={selectedKnowledgeDoc}
+            memories={agentMemories}
+            memoriesLoading={agentMemoriesLoading}
+            ragResult={ragRetrieveResult}
+            uploading={knowledgeUploading}
+            retrieving={knowledgeRetrieving}
+            savingMemory={memorySaving}
+            deletingDocId={deletingDocId}
+            deletingMemoryId={deletingMemoryId}
+            error={knowledgeError}
+            onRefresh={() => void loadKnowledgeWorkspace()}
+            onUploadDocument={handleUploadKnowledgeDocument}
+            onSelectDocument={handleSelectKnowledgeDocument}
+            onDeleteDocument={handleDeleteKnowledgeDocument}
+            onRetrieve={handleRetrieveKnowledge}
+            onCreateMemory={handleCreateMemoryEntry}
+            onTogglePinMemory={handleTogglePinMemoryEntry}
+            onDeleteMemory={handleDeleteMemoryEntry}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 7 LangGraph Multi-Agent Orchestration Workspace
+        AgentFlow • Phase 8 RAG & Long-Term Memory Multi-Agent Orchestration Workspace
       </footer>
 
       {/* Modals */}

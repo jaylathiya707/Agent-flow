@@ -630,3 +630,177 @@ export interface WorkflowHistoryClearResponse {
   skipped_active_count: number;
   detail: string;
 }
+
+export type DocumentStatus = "PENDING" | "INDEXED" | "FAILED";
+export type MemoryScope = "USER" | "PROJECT" | "WORKFLOW";
+export type RetrievalMode =
+  | "semantic"
+  | "hybrid"
+  | "lexical_fallback"
+  | "test_deterministic"
+  | "none";
+
+export interface VectorBackendCapability {
+  dialect: string;
+  pgvector_available: boolean;
+  pgvector_installed: boolean;
+  storage_mode: "pgvector" | "json_cosine";
+  notice: string | null;
+}
+
+export interface MemoryCapabilities {
+  embedding_provider: string;
+  configured_embedding_provider?: string | null;
+  embedding_model: string | null;
+  embedding_dimensions: number;
+  semantic_available: boolean;
+  is_test_embedding: boolean;
+  embedding_notice: string | null;
+  max_file_bytes?: number | null;
+  database_vector_indexing_available?: boolean;
+  vector_backend: VectorBackendCapability;
+}
+
+export interface DocumentChunkItem {
+  id: string;
+  document_id: string;
+  chunk_index: number;
+  content: string;
+  token_count: number;
+  char_start: number;
+  char_end: number;
+  page_number: number | null;
+  section_title: string | null;
+  has_embedding: boolean;
+  embedding_dimensions: number;
+  is_test_embedding: boolean;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface KnowledgeDocumentSummary {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  title: string;
+  file_name: string;
+  file_format: string;
+  file_size_bytes: number;
+  page_count: number;
+  chunk_count: number;
+  status: DocumentStatus;
+  embedding_provider: string;
+  embedding_model: string | null;
+  embedding_dimensions: number;
+  is_test_embedding: boolean;
+  error_message: string | null;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeDocumentDetail extends KnowledgeDocumentSummary {
+  content_sha256: string;
+  mime_type: string | null;
+  chunks: DocumentChunkItem[];
+}
+
+export interface KnowledgeDocumentListResponse {
+  items: KnowledgeDocumentSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RetrievedChunkItem {
+  chunk_id: string;
+  document_id: string;
+  document_title: string;
+  file_name: string;
+  chunk_index: number;
+  page_number: number | null;
+  section_title: string | null;
+  snippet: string;
+  score: number;
+  retrieval_mode: RetrievalMode;
+  is_test_embedding: boolean;
+  project_id: string | null;
+}
+
+export interface RAGCitationItem {
+  document_id: string;
+  document_title: string;
+  file_name: string;
+  chunk_id: string;
+  chunk_index: number;
+  page_number: number | null;
+  section_title: string | null;
+  score: number;
+}
+
+export interface RetrievedMemoryItem {
+  memory_id: string;
+  title: string;
+  content: string;
+  scope: MemoryScope;
+  category: string;
+  project_id: string | null;
+  score: number;
+  is_pinned: boolean;
+  retrieval_mode: RetrievalMode;
+}
+
+export interface RAGRetrieveResponse {
+  query: string;
+  project_id: string | null;
+  chunks: RetrievedChunkItem[];
+  memories: RetrievedMemoryItem[];
+  citations: RAGCitationItem[];
+  semantic_available: boolean;
+  retrieval_mode: RetrievalMode;
+  notice: string | null;
+}
+
+export interface AgentMemoryItem {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  scope: MemoryScope;
+  category: string;
+  title: string;
+  content: string;
+  source_type: string;
+  source_id: string | null;
+  tags: string[];
+  has_embedding: boolean;
+  embedding_provider: string;
+  is_test_embedding: boolean;
+  is_pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentMemoryListResponse {
+  items: AgentMemoryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AgentMemoryCreatePayload {
+  title: string;
+  content: string;
+  scope: MemoryScope;
+  category: string;
+  project_id?: string | null;
+  tags?: string[];
+  is_pinned?: boolean;
+}
+
+export interface MemorySearchResponse {
+  query: string;
+  items: RetrievedMemoryItem[];
+  semantic_available: boolean;
+  retrieval_mode: RetrievalMode;
+  notice: string | null;
+}

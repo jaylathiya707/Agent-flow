@@ -1,0 +1,80 @@
+"""Phase 8 modular RAG and Long-Term Agent Memory package."""
+
+from ai_engine.memory.chunker import ChunkConfig, chunk_document, estimate_token_count
+from ai_engine.memory.document_loader import (
+    DEFAULT_MAX_DOCUMENT_BYTES,
+    DocumentIngestionError,
+    SUPPORTED_EXTENSIONS,
+    detect_document_format,
+    extract_document_content,
+    sanitize_filename,
+)
+from ai_engine.memory.embedding_provider import (
+    DeterministicTestEmbeddingProvider,
+    EmbeddingProvider,
+    EmbeddingProviderError,
+    NullEmbeddingProvider,
+    OpenAICompatibleEmbeddingProvider,
+    build_embedding_provider,
+)
+from ai_engine.memory.rag_service import build_citations_from_chunks, format_rag_context_prompt
+from ai_engine.memory.schemas import (
+    ChunkSpec,
+    DocumentExtractionResult,
+    DocumentFormatLiteral,
+    DocumentStatusLiteral,
+    EmbeddingBatchResult,
+    ExtractedPage,
+    MemoryScopeLiteral,
+    RAGCitation,
+    RAGContextPacket,
+    RetrievalModeLiteral,
+    RetrievedChunk,
+    RetrievedMemory,
+    VectorBackendCapability,
+    detect_sensitive_secret,
+)
+from ai_engine.memory.vector_store import (
+    cosine_similarity,
+    inspect_pgvector_capability,
+    lexical_relevance_score,
+    tokenize_terms,
+)
+
+__all__ = [
+    "ChunkConfig",
+    "ChunkSpec",
+    "DEFAULT_MAX_DOCUMENT_BYTES",
+    "DeterministicTestEmbeddingProvider",
+    "DocumentExtractionResult",
+    "DocumentFormatLiteral",
+    "DocumentIngestionError",
+    "DocumentStatusLiteral",
+    "EmbeddingBatchResult",
+    "EmbeddingProvider",
+    "EmbeddingProviderError",
+    "ExtractedPage",
+    "MemoryScopeLiteral",
+    "NullEmbeddingProvider",
+    "OpenAICompatibleEmbeddingProvider",
+    "RAGCitation",
+    "RAGContextPacket",
+    "RetrievalModeLiteral",
+    "RetrievedChunk",
+    "RetrievedMemory",
+    "SUPPORTED_EXTENSIONS",
+    "VectorBackendCapability",
+    "build_citations_from_chunks",
+    "build_embedding_provider",
+    "chunk_document",
+    "cosine_similarity",
+    "detect_document_format",
+    "detect_sensitive_secret",
+    "estimate_token_count",
+    "extract_document_content",
+    "format_rag_context_prompt",
+    "inspect_pgvector_capability",
+    "lexical_relevance_score",
+    "sanitize_filename",
+    "tokenize_terms",
+]

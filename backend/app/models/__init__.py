@@ -22,7 +22,9 @@ Planned for subsequent phases (intentionally unimplemented):
 
 from app.db.base import Base
 from app.models.enums import (
+    DocumentStatus,
     ExecutionStatus,
+    MemoryScope,
     PlanStatus,
     PlanValidationStatus,
     ResearchValidationStatus,
@@ -36,6 +38,7 @@ from app.models.execution import (
     ExecutionTaskAttempt,
     ToolExecutionRecord,
 )
+from app.models.memory import AgentMemory, DocumentChunk, KnowledgeDocument
 from app.models.workflow import WorkflowCheckpoint, WorkflowRun
 from app.models.planner import (
     PlanningMilestone,
@@ -63,11 +66,16 @@ PLANNED_MODELS: tuple[str, ...] = (
 )
 
 __all__ = [
+    "AgentMemory",
     "Base",
+    "DocumentChunk",
+    "DocumentStatus",
     "ExecutionEvent",
     "ExecutionSession",
     "ExecutionStatus",
     "ExecutionTaskAttempt",
+    "KnowledgeDocument",
+    "MemoryScope",
     "PLANNED_MODELS",
     "PlanStatus",
     "PlanValidationStatus",

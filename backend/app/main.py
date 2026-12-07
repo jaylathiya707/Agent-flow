@@ -9,6 +9,7 @@ from app.api.routes import (
     dashboard_router,
     executions_router,
     health_router,
+    memory_router,
     orchestration_router,
     planner_router,
     projects_router,
@@ -129,6 +130,7 @@ def create_app() -> FastAPI:
     application.include_router(planner_router, prefix=settings.api_prefix)
     application.include_router(executions_router, prefix=settings.api_prefix)
     application.include_router(orchestration_router, prefix=settings.api_prefix)
+    application.include_router(memory_router, prefix=settings.api_prefix)
     return application
 
 

@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ai_engine.memory import format_rag_context_prompt  # noqa: E402
 from ai_engine.planner import (  # noqa: E402
     GoalAnalysis,
     PlanValidationReport,
@@ -40,6 +41,7 @@ from app.models.planner import (  # noqa: E402
 )
 from app.models.project import Project  # noqa: E402
 from app.models.task import Task  # noqa: E402
+from app.schemas.memory import RAGRetrieveRequest  # noqa: E402
 from app.schemas.planner import (  # noqa: E402
     PlanApproveRequest,
     PlanApproveResponse,
@@ -57,7 +59,7 @@ from app.services.exceptions import (  # noqa: E402
     ResourceNotFoundError,
     ServiceDatabaseError,
 )
-from app.services import research_service  # noqa: E402
+from app.services import memory_service, research_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +200,22 @@ def generate_and_save_plan(
                 owned_report
             )
 
+    rag_context_text: str | None = None
+    if payload.use_rag:
+        packet = memory_service.retrieve_rag_context(
+            db,
+            owner_id=owner_id,
+            payload=RAGRetrieveRequest(
+                query=payload.goal,
+                project_id=payload.project_id,
+                top_k=settings.rag_default_top_k,
+                include_memories=True,
+                strict_project_scope=(payload.project_id is not None),
+            ),
+        )
+        formatted = format_rag_context_prompt(packet)
+        rag_context_text = formatted or None
+
     result = planner_agent.generate_plan(
         payload.goal,
         constraints=payload.constraints,
@@ -206,6 +224,7 @@ def generate_and_save_plan(
         max_tasks_limit=settings.planner_max_tasks_limit,
         timeout_seconds=settings.llm_timeout_seconds,
         research_context=research_context,
+        rag_context=rag_context_text,
     )
     plan = result.plan
 

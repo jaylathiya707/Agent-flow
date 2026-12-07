@@ -22,7 +22,7 @@ from ai_engine.orchestration import (  # noqa: E402
     SQLAlchemyCheckpointSaver,
 )
 from app.db.session import get_session_factory  # noqa: E402
-from app.models.enums import WorkflowStatus  # noqa: E402
+from app.models.enums import MemoryScope, WorkflowStatus  # noqa: E402
 from app.models.execution import ExecutionSession  # noqa: E402
 from app.models.planner import PlanningSession  # noqa: E402
 from app.models.workflow import WorkflowCheckpoint, WorkflowRun  # noqa: E402
@@ -31,6 +31,7 @@ from app.schemas.execution import (  # noqa: E402
     ExecutionStartRequest,
     ExecutionTaskOverride,
 )
+from app.schemas.memory import AgentMemoryCreate  # noqa: E402
 from app.schemas.orchestration import (  # noqa: E402
     WorkflowApproveRequest,
     WorkflowHistoryClearResponse,
@@ -48,7 +49,13 @@ from app.schemas.planner import (  # noqa: E402
     PlannerValidateRequest,
 )
 from app.schemas.research import ResearchGenerateRequest  # noqa: E402
-from app.services import execution_service, planner_service, research_service  # noqa: E402
+from app.services import (  # noqa: E402
+    execution_service,
+    memory_service,
+    planner_service,
+    research_service,
+)
+from app.services.memory_service import MemoryValidationError  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
@@ -104,6 +111,8 @@ class _BackendOrchestrationServiceAdapter:
         goal: str,
         constraints: str | None,
         preferred_tech_stack: str | None,
+        project_id: str | None = None,
+        use_rag: bool = True,
     ) -> dict[str, Any]:
         res = research_service.generate_and_save_research(
             self._db,
@@ -112,6 +121,8 @@ class _BackendOrchestrationServiceAdapter:
                 goal=goal,
                 constraints=constraints,
                 preferred_tech_stack=preferred_tech_stack,
+                project_id=uuid.UUID(project_id) if project_id else None,
+                use_rag=use_rag,
             ),
         )
         return res.model_dump(mode="json")
@@ -125,6 +136,8 @@ class _BackendOrchestrationServiceAdapter:
         preferred_tech_stack: str | None,
         max_tasks: int,
         research_report_id: str | None,
+        project_id: str | None = None,
+        use_rag: bool = True,
     ) -> dict[str, Any]:
         plan = planner_service.generate_and_save_plan(
             self._db,
@@ -137,6 +150,8 @@ class _BackendOrchestrationServiceAdapter:
                 research_report_id=(
                     uuid.UUID(research_report_id) if research_report_id else None
                 ),
+                project_id=uuid.UUID(project_id) if project_id else None,
+                use_rag=use_rag,
             ),
         )
         return plan.model_dump(mode="json")
@@ -360,6 +375,50 @@ def _sync_workflow_from_state(row: WorkflowRun, state: dict[str, Any]) -> None:
         row.completed_at = None
 
 
+def _record_workflow_completion_memory(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    row: WorkflowRun,
+    state: dict[str, Any],
+) -> None:
+    """Persist a concise secret-free workflow outcome memory on COMPLETED workflows."""
+    if row.workflow_status != WorkflowStatus.COMPLETED:
+        return
+    if not bool(state.get("save_workflow_memory", True)):
+        return
+    research_title = (row.research_summary_json or {}).get("report_title") or "N/A"
+    plan_title = (row.plan_summary_json or {}).get("plan_title") or "N/A"
+    exec_status = (row.execution_summary_json or {}).get("status") or "SUCCEEDED"
+    project_id = row.approved_project_id
+    if state.get("project_id") and project_id is None:
+        try:
+            project_id = uuid.UUID(str(state["project_id"]))
+        except ValueError:
+            project_id = None
+    content = (
+        f"Completed workflow for goal: {row.original_goal}. "
+        f"Research: {research_title}. Plan: {plan_title}. Execution: {exec_status}."
+    )
+    try:
+        memory_service.create_memory(
+            db,
+            owner_id=owner_id,
+            payload=AgentMemoryCreate(
+                title=f"Workflow Outcome: {row.original_goal[:140]}",
+                content=content,
+                scope=MemoryScope.WORKFLOW,
+                category="workflow_outcome",
+                project_id=project_id,
+                source_type="workflow",
+                source_id=str(row.id),
+                tags=["workflow", "completed"],
+            ),
+        )
+    except (MemoryValidationError, Exception) as exc:
+        logger.debug("Skipped workflow completion memory capture: %s", exc)
+
+
 def start_workflow(
     db: Session,
     *,
@@ -416,6 +475,9 @@ def start_workflow(
         "constraints": payload.constraints,
         "preferred_tech_stack": payload.preferred_tech_stack,
         "max_tasks": payload.max_tasks,
+        "project_id": str(payload.project_id) if payload.project_id else None,
+        "use_rag": payload.use_rag,
+        "save_workflow_memory": payload.save_workflow_memory,
         "granted_permissions": granted_perms,
         "task_overrides": overrides_dump,
         "retry_count": 0,
@@ -677,6 +739,7 @@ def resume_workflow(
             row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
             _sync_workflow_from_state(row, final_state)
             db.commit()
+            _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
         except SQLAlchemyError as exc:
             db.rollback()
             logger.warning("Failed to resume workflow %s: %s", workflow_id, type(exc).__name__)
@@ -696,6 +759,7 @@ def resume_workflow(
             row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
             _sync_workflow_from_state(row, final_state)
             db.commit()
+            _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
         except SQLAlchemyError as exc:
             db.rollback()
             logger.warning("Failed to retry workflow %s: %s", workflow_id, type(exc).__name__)

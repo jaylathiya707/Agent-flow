@@ -83,6 +83,7 @@ class PlannerAgent:
         max_tasks: int,
         fallback_reason: str | None,
         research_context: ResearchContextInput | None = None,
+        rag_context: str | None = None,
     ) -> PlannerGenerationResult:
         milestones, tasks = self._task_decomposer.decompose(
             analysis,
@@ -107,6 +108,13 @@ class PlannerAgent:
                 f" Informed by research report '{research_context.report_title}'."
             )
 
+        assumptions = list(analysis.assumptions)
+        if rag_context and rag_context.strip():
+            plan_summary += " Grounded with retrieved workspace knowledge/memory."
+            assumptions.append(
+                "Execution plan incorporates retrieved workspace knowledge base and long-term memory context."
+            )
+
         candidate = GeneratedPlanData(
             plan_title=plan_title,
             plan_summary=plan_summary,
@@ -116,7 +124,7 @@ class PlannerAgent:
             tasks=ordered_tasks,
             execution_sequence=execution_sequence,
             risks=self._build_risks(analysis, research_context=research_context),
-            assumptions=analysis.assumptions,
+            assumptions=assumptions,
             effort_note=effort_note,
             total_estimated_hours=total_hours,
         )
@@ -147,6 +155,7 @@ class PlannerAgent:
         max_tasks_limit: int = 30,
         timeout_seconds: float = 20.0,
         research_context: ResearchContextInput | dict[str, Any] | None = None,
+        rag_context: str | None = None,
     ) -> PlannerGenerationResult:
         """Generate and validate a complete execution plan from a user goal."""
         if max_tasks < 1 or max_tasks > max_tasks_limit:
@@ -190,6 +199,8 @@ class PlannerAgent:
                     f"- Phases: {'; '.join(parsed_research.recommended_phases[:4]) or 'N/A'}\n"
                     f"- Planner Hints: {'; '.join(parsed_research.planner_hints[:4]) or 'N/A'}\n"
                 )
+            if rag_context and rag_context.strip():
+                prompt += f"\nWorkspace Knowledge & Memory Context:\n{rag_context.strip()}\n"
             try:
                 raw_llm_plan = self._llm_provider.generate_structured_plan(
                     prompt,
@@ -230,6 +241,7 @@ class PlannerAgent:
             max_tasks=max_tasks,
             fallback_reason=fallback_reason,
             research_context=parsed_research,
+            rag_context=rag_context,
         )
 
     def validate_proposed_plan(

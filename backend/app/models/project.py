@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.memory import AgentMemory, KnowledgeDocument
     from app.models.task import Task
     from app.models.user import User
 
@@ -48,4 +49,10 @@ class Project(Base, TimestampMixin):
     tasks: Mapped[list["Task"]] = relationship(
         back_populates="project",
         cascade="all, delete-orphan",
+    )
+    knowledge_documents: Mapped[list["KnowledgeDocument"]] = relationship(
+        back_populates="project",
+    )
+    agent_memories: Mapped[list["AgentMemory"]] = relationship(
+        back_populates="project",
     )
