@@ -2,8 +2,8 @@
 
 **A Reliability-Aware Multi-Agent AI Orchestration Platform with Adaptive Task Planning, Tool Integration, and Human-in-the-Loop Verification.**
 
-> **Current Status — Phase 4: Authentication & Authorization**
-> This repository includes the Phase 1 foundation, Phase 2 PostgreSQL + SQLAlchemy 2.0 + Alembic integration, Phase 3 Project/Task/Dashboard modules, and Phase 4 Argon2id authentication, short-lived JWT access tokens, HttpOnly rotating refresh cookies with reuse detection, login rate limiting, and strict per-user resource ownership enforcement. AI agents and orchestration workflows remain deferred to later phases.
+> **Current Status — Phase 5: Intelligent Planner Agent**
+> This repository includes the Phase 1–4 foundation, PostgreSQL + Alembic persistence, Project/Task/Dashboard modules, and Argon2id + JWT authentication, plus the Phase 5 modular Intelligent Planner Agent (`ai_engine/planner/`), provider-independent LLM abstraction with deterministic fallback, DAG dependency validation, persistent planning sessions, and human-in-the-loop plan approval UI. Multi-agent LangGraph execution remains deferred to later phases.
 
 ---
 
@@ -93,4 +93,4 @@ npm run build
 
 ## Architectural Highlights
 
-See [docs/architecture.md](docs/architecture.md), [docs/api.md](docs/api.md), [docs/phase3-report.md](docs/phase3-report.md), and [docs/phase4-report.md](docs/phase4-report.md) for detailed architecture, REST endpoint contracts, and phase implementation reports.
+See [docs/architecture.md](docs/architecture.md), [docs/api.md](docs/api.md), [docs/phase3-report.md](docs/phase3-report.md), [docs/phase4-report.md](docs/phase4-report.md), and [docs/phase5-report.md](docs/phase5-report.md) for detailed architecture, REST endpoint contracts, and phase implementation reports.

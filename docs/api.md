@@ -127,3 +127,43 @@ Returns live PostgreSQL-aggregated metrics (`200 OK`):
 }
 ```
 - `overdue_tasks` counts tasks with `due_date < now(UTC)` and `status != COMPLETED`.
+
+---
+
+## Intelligent Planner Endpoints (Authenticated & Owner-Scoped)
+
+All planner endpoints require `Authorization: Bearer <access_token>` and enforce `owner_id == current_user.id`.
+
+### `POST /api/planner/generate`
+Analyze a natural-language goal and persist a structured `DRAFT` planning session (`201 Created`).
+- **Body:**
+  ```json
+  {
+    "goal": "Build an e-commerce website with user authentication, product management, payment integration, shopping cart and admin dashboard.",
+    "constraints": "MVP within 4 weeks",
+    "preferred_tech_stack": "React, FastAPI, PostgreSQL",
+    "max_tasks": 10
+  }
+  ```
+- **Notes:** Never creates `Project` or `Task` rows until explicitly approved. Records `generation_provider`, `model_name`, `is_fallback`, and `fallback_reason` transparently.
+
+### `POST /api/planner/validate`
+Validate a proposed or edited plan (`200 OK`, returning `PlanValidationReport` with `is_valid`, `status`, `errors`, `warnings`, `repaired_issues`). Checks empty plans, missing titles, invalid priorities, non-positive effort, invalid dependencies, circular dependencies (DAG), topological order, and max task limits.
+
+### `GET /api/planner/history`
+Return paginated `PlanningSessionSummary` records owned by the authenticated user (`status`, `limit` `1..50`, `offset` `>= 0`).
+
+### `DELETE /api/planner/history`
+Delete all `PlanningSession` records (plus planner milestones, tasks, and dependencies) owned by the authenticated user (`200 OK`, returns `{"deleted_count": <int>, "detail": "<str>"}`). Previously created `Project` and `Task` records from approved plans remain untouched.
+
+### `GET /api/planner/{plan_id}`
+Return full `PlanningSessionRead` details (`200 OK`, `403` if owned by another user, `404` if missing).
+
+### `DELETE /api/planner/{plan_id}`
+Delete one owned `PlanningSession` and its planner child records (`204 No Content`, `403` if owned by another user, `404` if missing). Previously created `Project` and `Task` records from an approved plan remain untouched.
+
+### `POST /api/planner/{plan_id}/approve`
+Atomically approve a `DRAFT` plan and materialize 1 `Project` + its `Task` records inside a single database transaction (`200 OK`, `409 Conflict` if already approved or rejected, `403` if not owner). Accepts optional edited `project_name`, `project_description`, and `tasks` overrides (re-validated before persistence).
+
+### `POST /api/planner/{plan_id}/reject`
+Mark a `DRAFT` plan as `REJECTED` (`200 OK`, `409 Conflict` if already approved).

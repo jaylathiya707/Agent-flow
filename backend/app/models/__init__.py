@@ -1,10 +1,11 @@
 """SQLAlchemy ORM model registry for AgentFlow.
 
 Implemented models:
-- User (Phase 2, extended in Phase 4 with password_hash)
+- User (Phase 2, extended in Phase 4)
 - Project (Phase 2)
-- Task (Phase 2, extended in Phase 3 with due_date)
+- Task (Phase 2, extended in Phase 3)
 - RefreshSession (Phase 4)
+- PlanningSession, PlanningMilestone, PlanningTask, PlanningTaskDependency (Phase 5)
 
 Planned for subsequent phases (intentionally unimplemented):
 - Subtask
@@ -20,7 +21,18 @@ Planned for subsequent phases (intentionally unimplemented):
 """
 
 from app.db.base import Base
-from app.models.enums import TaskPriority, TaskStatus
+from app.models.enums import (
+    PlanStatus,
+    PlanValidationStatus,
+    TaskPriority,
+    TaskStatus,
+)
+from app.models.planner import (
+    PlanningMilestone,
+    PlanningSession,
+    PlanningTask,
+    PlanningTaskDependency,
+)
 from app.models.project import Project
 from app.models.refresh_session import RefreshSession
 from app.models.task import Task
@@ -42,6 +54,12 @@ PLANNED_MODELS: tuple[str, ...] = (
 __all__ = [
     "Base",
     "PLANNED_MODELS",
+    "PlanStatus",
+    "PlanValidationStatus",
+    "PlanningMilestone",
+    "PlanningSession",
+    "PlanningTask",
+    "PlanningTaskDependency",
     "Project",
     "RefreshSession",
     "Task",

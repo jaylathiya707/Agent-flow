@@ -1,1 +1,5 @@
-"""AgentFlow AI Engine package (reserved for future LangGraph orchestration)."""
+"""AgentFlow AI Engine package."""
+
+from ai_engine.planner import PlannerAgent
+
+__all__ = ["PlannerAgent"]

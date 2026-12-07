@@ -55,3 +55,14 @@ AgentFlow uses a modular monorepo layout to keep concerns cleanly separated whil
 - **Rate Limiting (`backend/app/core/rate_limit.py`)**: Sliding-window failed-login limiter per `(client_ip, email)` returning `429 Too Many Requests` with `Retry-After`.
 - **Service-Layer Ownership Enforcement**: Removed the temporary `workspace@agentflow.local` fallback; `project_service`, `task_service`, and `dashboard_service` enforce `owner_id == current_user.id` at the query boundary to prevent IDOR/BOLA.
 - **Frontend Token Hygiene (`frontend/src/lib/api.ts`)**: Keeps access tokens strictly in memory (never `localStorage`/`sessionStorage`), sends `credentials: "include"`, and deduplicates concurrent `401` refresh calls via a single-flight promise lock.
+
+## 7. Phase 5 — Intelligent Planner Agent & Persistent Plans
+
+- **Modular Planner Engine (`ai_engine/planner/`)**:
+  - `PlannerAgent` coordinates `GoalAnalyzer`, `TaskDecomposer`, `PriorityEngine`, `EffortEstimator`, `DependencyAnalyzer` (Kahn's topological sort + cycle detection), and `PlanValidator`.
+- **Provider-Independent LLM Abstraction (`llm_provider.py`)**:
+  - Supports external/local OpenAI-compatible JSON endpoints (`AGENTFLOW_LLM_PROVIDER`, `AGENTFLOW_LLM_API_KEY`, `AGENTFLOW_LLM_BASE_URL`, `AGENTFLOW_LLM_MODEL`, `AGENTFLOW_LLM_TIMEOUT_SECONDS`) and `NullLLMProvider` for offline testing.
+  - Timeouts, HTTP `429` rate limits, malformed JSON, and invalid schemas safely trigger the deterministic fallback planner while transparently recording `is_fallback=true`, `generation_provider="deterministic_fallback"`, and `fallback_reason`.
+- **Normalized Plan Persistence (`0004_phase5_planner_tables`)**:
+  - `planning_sessions`, `planning_milestones`, `planning_tasks`, and `planning_task_dependencies` store generated drafts, DAG edges, and links (`approved_project_id`, `approved_task_id`) without duplicating `Project`/`Task` records prior to approval.
+- **Transactional HITL Approval**: `POST /api/planner/{plan_id}/approve` validates edits and materializes `Project` and `Task` rows in a single atomic transaction with full rollback on failure.

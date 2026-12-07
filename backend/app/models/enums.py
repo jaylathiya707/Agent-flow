@@ -30,6 +30,22 @@ class TaskPriority(str, Enum):
     CRITICAL = "URGENT"
 
 
+class PlanStatus(str, Enum):
+    """Lifecycle status of an intelligent planner session."""
+
+    DRAFT = "DRAFT"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class PlanValidationStatus(str, Enum):
+    """Validation outcome for a generated or edited execution plan."""
+
+    VALID = "VALID"
+    REPAIRED = "REPAIRED"
+    INVALID = "INVALID"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

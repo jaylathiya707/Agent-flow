@@ -2,32 +2,47 @@ import { useCallback, useEffect, useState } from "react";
 import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
+import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
 import { ProjectsView } from "./components/ProjectsView";
 import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
+  approvePlan,
   clearAccessToken,
+  clearPlanHistory,
   createProject,
   createTask,
+  deletePlan,
   deleteProject,
   deleteTask,
   fetchCurrentUser,
   fetchDashboardStats,
   fetchDbHealthStatus,
   fetchHealthStatus,
+  fetchPlanningHistory,
+  fetchPlanningSession,
   fetchProjects,
   fetchTasks,
+  generatePlan,
   logoutUser,
   refreshSession,
+  rejectPlan,
   setSessionExpiredHandler,
   updateProject,
   updateTask,
+  validatePlan,
 } from "./lib/api";
 import type {
   DashboardStats,
   DatabaseHealthResponse,
   HealthResponse,
+  PlanApprovePayload,
+  PlanValidationReport,
+  PlannerGeneratePayload,
+  PlannerTask,
+  PlanningSession,
+  PlanningSessionSummary,
   Project,
   ProjectCreatePayload,
   ProjectUpdatePayload,
@@ -39,7 +54,7 @@ import type {
   User,
 } from "./types/api";
 
-type ActiveTab = "dashboard" | "projects" | "tasks";
+type ActiveTab = "dashboard" | "projects" | "tasks" | "planner";
 
 interface NotificationState {
   type: "success" | "error";
@@ -105,6 +120,18 @@ export function App() {
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
+  // Planner state
+  const [activePlan, setActivePlan] = useState<PlanningSession | null>(null);
+  const [planHistory, setPlanHistory] = useState<PlanningSessionSummary[]>([]);
+  const [planHistoryLoading, setPlanHistoryLoading] = useState(false);
+  const [planGenerating, setPlanGenerating] = useState(false);
+  const [planValidating, setPlanValidating] = useState(false);
+  const [planApproving, setPlanApproving] = useState(false);
+  const [planRejecting, setPlanRejecting] = useState(false);
+  const [planDeletingId, setPlanDeletingId] = useState<string | null>(null);
+  const [planClearingHistory, setPlanClearingHistory] = useState(false);
+  const [plannerError, setPlannerError] = useState<string | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -120,6 +147,11 @@ export function App() {
     setStatusFilter("");
     setPriorityFilter("");
     setTaskOffset(0);
+    setActivePlan(null);
+    setPlanHistory([]);
+    setPlanDeletingId(null);
+    setPlanClearingHistory(false);
+    setPlannerError(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -291,6 +323,21 @@ export function App() {
     return () => controller.abort();
   }, [currentUser, loadProjects, projectSearch]);
 
+  const loadPlanHistory = useCallback(async (signal?: AbortSignal) => {
+    setPlanHistoryLoading(true);
+    try {
+      const data = await fetchPlanningHistory({ limit: 30 }, signal);
+      setPlanHistory(data.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setPlannerError(err instanceof Error ? err.message : "Failed to load plan history");
+    } finally {
+      setPlanHistoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -300,9 +347,186 @@ export function App() {
     return () => controller.abort();
   }, [currentUser, loadTasks]);
 
+  useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
+    const controller = new AbortController();
+    void loadPlanHistory(controller.signal);
+    return () => controller.abort();
+  }, [currentUser, loadPlanHistory]);
+
   const refreshWorkspace = useCallback(async () => {
-    await Promise.all([loadStats(), loadProjects(projectSearch), loadTasks()]);
-  }, [loadStats, loadProjects, projectSearch, loadTasks]);
+    await Promise.all([
+      loadStats(),
+      loadProjects(projectSearch),
+      loadTasks(),
+      loadPlanHistory(),
+    ]);
+  }, [loadStats, loadProjects, projectSearch, loadTasks, loadPlanHistory]);
+
+  const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
+    setPlanGenerating(true);
+    setPlannerError(null);
+    try {
+      const created = await generatePlan(payload);
+      setActivePlan(created);
+      await loadPlanHistory();
+      notify(
+        "success",
+        created.is_fallback
+          ? `Plan "${created.plan_title}" generated using deterministic fallback.`
+          : `Plan "${created.plan_title}" generated via ${created.generation_provider}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to generate plan.";
+      setPlannerError(message);
+      notify("error", message);
+    } finally {
+      setPlanGenerating(false);
+    }
+  };
+
+  const handleSelectPlan = async (planId: string) => {
+    setPlannerError(null);
+    try {
+      const loaded = await fetchPlanningSession(planId);
+      setActivePlan(loaded);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to load selected plan.";
+      setPlannerError(message);
+      notify("error", message);
+    }
+  };
+
+  const handleValidateDraft = async (
+    plan: PlanningSession,
+    editedTitle: string,
+    editedSummary: string,
+    editedTasks: PlannerTask[]
+  ): Promise<PlanValidationReport | null> => {
+    setPlanValidating(true);
+    setPlannerError(null);
+    try {
+      return await validatePlan({
+        plan_title: editedTitle.trim() || plan.plan_title,
+        plan_summary: editedSummary.trim() || plan.plan_summary,
+        objective: plan.objective,
+        goal_analysis: plan.goal_analysis,
+        milestones: plan.milestones,
+        tasks: editedTasks.map((t) => ({
+          temp_id: t.temp_id,
+          title: t.title,
+          description: t.description,
+          priority: t.priority,
+          estimated_hours: Number(t.estimated_hours) || 0,
+          milestone_key: t.milestone_key || "M1",
+          dependencies: t.dependencies,
+          execution_order: t.execution_order,
+          requires_human_approval: t.requires_human_approval,
+          subtasks: t.subtasks,
+        })),
+        risks: plan.risks,
+        assumptions: plan.assumptions,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Validation failed.";
+      setPlannerError(message);
+      notify("error", message);
+      return null;
+    } finally {
+      setPlanValidating(false);
+    }
+  };
+
+  const handleApprovePlan = async (planId: string, payload: PlanApprovePayload) => {
+    setPlanApproving(true);
+    setPlannerError(null);
+    try {
+      const result = await approvePlan(planId, payload);
+      setActivePlan(result.plan);
+      setSelectedProjectId(result.project_id);
+      setTaskOffset(0);
+      await Promise.all([loadStats(), loadProjects(projectSearch), loadPlanHistory()]);
+      setActiveTab("tasks");
+      notify(
+        "success",
+        `Approved! Created project "${result.project_name}" with ${result.created_task_count} task(s).`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to approve plan.";
+      setPlannerError(message);
+      notify("error", message);
+    } finally {
+      setPlanApproving(false);
+    }
+  };
+
+  const handleRejectPlan = async (planId: string, reason?: string) => {
+    setPlanRejecting(true);
+    setPlannerError(null);
+    try {
+      const rejected = await rejectPlan(planId, reason);
+      setActivePlan(rejected);
+      await loadPlanHistory();
+      notify("success", `Plan "${rejected.plan_title}" marked as rejected.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to reject plan.";
+      setPlannerError(message);
+      notify("error", message);
+    } finally {
+      setPlanRejecting(false);
+    }
+  };
+
+  const handleDeletePlan = async (planId: string) => {
+    const targetTitle =
+      planHistory.find((item) => item.id === planId)?.plan_title ??
+      (activePlan?.id === planId ? activePlan.plan_title : null);
+    setPlanDeletingId(planId);
+    setPlannerError(null);
+    try {
+      await deletePlan(planId);
+      setPlanHistory((prev) => prev.filter((item) => item.id !== planId));
+      setActivePlan((prev) => (prev?.id === planId ? null : prev));
+      notify(
+        "success",
+        targetTitle
+          ? `Deleted planning session "${targetTitle}".`
+          : "Planning session deleted."
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Unable to delete planning session.";
+      setPlannerError(message);
+      notify("error", message);
+    } finally {
+      setPlanDeletingId(null);
+    }
+  };
+
+  const handleClearPlanHistory = async () => {
+    setPlanClearingHistory(true);
+    setPlannerError(null);
+    try {
+      const result = await clearPlanHistory();
+      setActivePlan(null);
+      await loadPlanHistory();
+      notify(
+        "success",
+        result.deleted_count > 0
+          ? `Cleared ${result.deleted_count} planning session(s) from history.`
+          : "Planner history is already empty."
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Unable to clear planner history.";
+      setPlannerError(message);
+      notify("error", message);
+    } finally {
+      setPlanClearingHistory(false);
+    }
+  };
 
   const handleAuthenticated = async (user: User) => {
     setAuthBanner(null);
@@ -499,6 +723,7 @@ export function App() {
                   { id: "dashboard", label: "Dashboard" },
                   { id: "projects", label: "Projects" },
                   { id: "tasks", label: "Tasks" },
+                  { id: "planner", label: "Planner" },
                 ] as const
               ).map((item) => (
                 <button
@@ -698,11 +923,38 @@ export function App() {
             }
           />
         )}
+
+        {activeTab === "planner" && (
+          <PlannerView
+            activePlan={activePlan}
+            history={planHistory}
+            historyLoading={planHistoryLoading}
+            generating={planGenerating}
+            validating={planValidating}
+            approving={planApproving}
+            rejecting={planRejecting}
+            deletingPlanId={planDeletingId}
+            clearingHistory={planClearingHistory}
+            error={plannerError}
+            onGenerate={handleGeneratePlan}
+            onSelectPlan={handleSelectPlan}
+            onValidateDraft={handleValidateDraft}
+            onApprove={handleApprovePlan}
+            onReject={handleRejectPlan}
+            onDeletePlan={handleDeletePlan}
+            onClearHistory={handleClearPlanHistory}
+            onOpenApprovedProject={(projectId) => {
+              setSelectedProjectId(projectId);
+              setTaskOffset(0);
+              setActiveTab("tasks");
+            }}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 4 Authenticated Workspace
+        AgentFlow • Phase 5 Intelligent Planner Workspace
       </footer>
 
       {/* Modals */}

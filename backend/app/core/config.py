@@ -23,6 +23,7 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "<port>",
     "<jwt-secret>",
     "<secret>",
+    "<llm-api-key>",
 )
 
 
@@ -132,6 +133,17 @@ class Settings(BaseSettings):
     login_rate_limit_max_attempts: int = 5
     login_rate_limit_window_seconds: int = 60
 
+    # LLM & Planner settings (Phase 5; never hardcode API keys)
+    llm_provider: str = "fallback"
+    llm_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTFLOW_LLM_API_KEY", "LLM_API_KEY"),
+    )
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 20.0
+    planner_max_tasks_limit: int = 30
+
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
         env_file_encoding="utf-8",
@@ -200,6 +212,17 @@ class Settings(BaseSettings):
                 "and set AGENTFLOW_JWT_SECRET_KEY in your root .env file."
             )
 
+        return stripped
+
+    @field_validator("llm_api_key", mode="before")
+    @classmethod
+    def normalize_llm_api_key(cls, value: str | None) -> str | None:
+        """Treat blank or template-placeholder LLM API keys as unset."""
+        if not isinstance(value, str):
+            return value
+        stripped = value.strip()
+        if not stripped or _contains_placeholder(stripped):
+            return None
         return stripped
 
     def require_database_url(self) -> str:

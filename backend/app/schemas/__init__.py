@@ -8,6 +8,20 @@ from app.schemas.auth import (
 )
 from app.schemas.dashboard import DashboardStatsResponse
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
+from app.schemas.planner import (
+    PlanApproveRequest,
+    PlanApproveResponse,
+    PlanApproveTaskOverride,
+    PlanRejectRequest,
+    PlanValidationReport,
+    PlannerGenerateRequest,
+    PlannerTaskRead,
+    PlannerValidateRequest,
+    PlanningHistoryClearResponse,
+    PlanningHistoryResponse,
+    PlanningSessionRead,
+    PlanningSessionSummary,
+)
 from app.schemas.project import (
     ProjectCreate,
     ProjectListResponse,
@@ -28,6 +42,18 @@ __all__ = [
     "DashboardStatsResponse",
     "DatabaseHealthResponse",
     "HealthResponse",
+    "PlanApproveRequest",
+    "PlanApproveResponse",
+    "PlanApproveTaskOverride",
+    "PlanRejectRequest",
+    "PlanValidationReport",
+    "PlannerGenerateRequest",
+    "PlannerTaskRead",
+    "PlannerValidateRequest",
+    "PlanningHistoryClearResponse",
+    "PlanningHistoryResponse",
+    "PlanningSessionRead",
+    "PlanningSessionSummary",
     "ProjectCreate",
     "ProjectListResponse",
     "ProjectRead",

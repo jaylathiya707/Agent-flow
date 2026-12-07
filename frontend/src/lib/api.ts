@@ -3,6 +3,14 @@ import type {
   DatabaseHealthResponse,
   HealthResponse,
   LoginPayload,
+  PlanApprovePayload,
+  PlanApproveResponse,
+  PlanStatus,
+  PlanValidationReport,
+  PlannerGeneratePayload,
+  PlanningHistoryClearResponse,
+  PlanningHistoryResponse,
+  PlanningSession,
   Project,
   ProjectCreatePayload,
   ProjectListResponse,
@@ -315,4 +323,95 @@ export async function updateTask(
 
 export async function deleteTask(taskId: string): Promise<void> {
   return apiRequest<void>(`/api/tasks/${taskId}`, { method: "DELETE" });
+}
+
+export async function generatePlan(
+  payload: PlannerGeneratePayload
+): Promise<PlanningSession> {
+  return apiRequest<PlanningSession>("/api/planner/generate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function validatePlan(payload: {
+  plan_title: string;
+  plan_summary: string;
+  objective: string;
+  goal_analysis: PlanningSession["goal_analysis"];
+  milestones: PlanningSession["milestones"];
+  tasks: Array<{
+    temp_id: string;
+    title: string;
+    description: string;
+    priority: string;
+    estimated_hours: number;
+    milestone_key: string;
+    dependencies: string[];
+    execution_order: number;
+    requires_human_approval: boolean;
+    subtasks: PlanningSession["tasks"][number]["subtasks"];
+  }>;
+  risks: string[];
+  assumptions: string[];
+}): Promise<PlanValidationReport> {
+  return apiRequest<PlanValidationReport>("/api/planner/validate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchPlanningHistory(
+  params: { status?: PlanStatus | ""; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<PlanningHistoryResponse> {
+  return apiRequest<PlanningHistoryResponse>(
+    "/api/planner/history",
+    { method: "GET", signal },
+    {
+      status: params.status,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchPlanningSession(
+  planId: string,
+  signal?: AbortSignal
+): Promise<PlanningSession> {
+  return apiRequest<PlanningSession>(`/api/planner/${planId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function approvePlan(
+  planId: string,
+  payload?: PlanApprovePayload
+): Promise<PlanApproveResponse> {
+  return apiRequest<PlanApproveResponse>(`/api/planner/${planId}/approve`, {
+    method: "POST",
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+}
+
+export async function rejectPlan(
+  planId: string,
+  reason?: string
+): Promise<PlanningSession> {
+  return apiRequest<PlanningSession>(`/api/planner/${planId}/reject`, {
+    method: "POST",
+    body: reason ? JSON.stringify({ reason }) : undefined,
+  });
+}
+
+export async function deletePlan(planId: string): Promise<void> {
+  return apiRequest<void>(`/api/planner/${planId}`, { method: "DELETE" });
+}
+
+export async function clearPlanHistory(): Promise<PlanningHistoryClearResponse> {
+  return apiRequest<PlanningHistoryClearResponse>("/api/planner/history", {
+    method: "DELETE",
+  });
 }

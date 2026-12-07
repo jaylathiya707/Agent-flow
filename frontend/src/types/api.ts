@@ -136,3 +136,147 @@ export interface DashboardStats {
   high_priority_tasks: number;
   overdue_tasks: number;
 }
+
+export type PlanStatus = "DRAFT" | "APPROVED" | "REJECTED";
+export type PlanValidationStatus = "VALID" | "REPAIRED" | "INVALID";
+
+export interface GoalAnalysis {
+  main_objective: string;
+  domain: string;
+  functional_requirements: string[];
+  technical_requirements: string[];
+  constraints: string[];
+  missing_information: string[];
+  assumptions: string[];
+}
+
+export interface PlannerMilestone {
+  milestone_key: string;
+  title: string;
+  description: string;
+  sequence_order: number;
+}
+
+export interface PlannerSubtask {
+  title: string;
+  description: string;
+  estimated_hours: number;
+}
+
+export interface PlannerTask {
+  id: string;
+  temp_id: string;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  estimated_hours: number;
+  milestone_key: string | null;
+  dependencies: string[];
+  execution_order: number;
+  requires_human_approval: boolean;
+  approved_task_id: string | null;
+  subtasks: PlannerSubtask[];
+}
+
+export interface PlanningSession {
+  id: string;
+  owner_id: string;
+  approved_project_id: string | null;
+  goal: string;
+  constraints: string | null;
+  preferred_tech_stack: string | null;
+  max_tasks: number;
+  plan_title: string;
+  plan_summary: string;
+  objective: string;
+  goal_analysis: GoalAnalysis;
+  milestones: PlannerMilestone[];
+  tasks: PlannerTask[];
+  execution_sequence: string[];
+  risks: string[];
+  assumptions: string[];
+  validation_warnings: string[];
+  effort_note: string;
+  generation_provider: string;
+  model_name: string | null;
+  is_fallback: boolean;
+  fallback_reason: string | null;
+  status: PlanStatus;
+  validation_status: PlanValidationStatus;
+  total_estimated_hours: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanningSessionSummary {
+  id: string;
+  owner_id: string;
+  approved_project_id: string | null;
+  goal: string;
+  max_tasks: number;
+  plan_title: string;
+  plan_summary: string;
+  generation_provider: string;
+  model_name: string | null;
+  is_fallback: boolean;
+  status: PlanStatus;
+  validation_status: PlanValidationStatus;
+  total_estimated_hours: number;
+  task_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanningHistoryResponse {
+  items: PlanningSessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PlannerGeneratePayload {
+  goal: string;
+  constraints?: string | null;
+  preferred_tech_stack?: string | null;
+  max_tasks?: number;
+}
+
+export interface PlanValidationReport {
+  is_valid: boolean;
+  status: PlanValidationStatus;
+  errors: string[];
+  warnings: string[];
+  repaired_issues: string[];
+}
+
+export interface PlanApproveTaskOverride {
+  temp_id: string;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  estimated_hours: number;
+  milestone_key: string;
+  dependencies: string[];
+  execution_order: number;
+  requires_human_approval: boolean;
+  subtasks: PlannerSubtask[];
+}
+
+export interface PlanApprovePayload {
+  project_name?: string;
+  project_description?: string;
+  tasks?: PlanApproveTaskOverride[];
+}
+
+export interface PlanApproveResponse {
+  plan: PlanningSession;
+  project_id: string;
+  project_name: string;
+  created_task_ids: string[];
+  created_task_count: number;
+}
+
+export interface PlanningHistoryClearResponse {
+  deleted_count: number;
+  detail: string;
+}
