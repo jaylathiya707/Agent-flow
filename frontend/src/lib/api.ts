@@ -1,6 +1,13 @@
 import type {
   DashboardStats,
   DatabaseHealthResponse,
+  ExecutionEventsResponse,
+  ExecutionHistoryClearResponse,
+  ExecutionListResponse,
+  ExecutionRetryPayload,
+  ExecutionSession,
+  ExecutionStartPayload,
+  ExecutionStatus,
   HealthResponse,
   LoginPayload,
   PlanApprovePayload,
@@ -454,4 +461,80 @@ export async function fetchResearchReport(
 
 export async function deleteResearchReport(researchId: string): Promise<void> {
   return apiRequest<void>(`/api/research/${researchId}`, { method: "DELETE" });
+}
+
+export async function startExecution(
+  payload: ExecutionStartPayload
+): Promise<ExecutionSession> {
+  return apiRequest<ExecutionSession>("/api/executions/start", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchExecutions(
+  params: {
+    status?: ExecutionStatus | "";
+    project_id?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<ExecutionListResponse> {
+  return apiRequest<ExecutionListResponse>(
+    "/api/executions",
+    { method: "GET", signal },
+    {
+      status: params.status,
+      project_id: params.project_id,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchExecutionSession(
+  executionId: string,
+  signal?: AbortSignal
+): Promise<ExecutionSession> {
+  return apiRequest<ExecutionSession>(`/api/executions/${executionId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function fetchExecutionEvents(
+  executionId: string,
+  signal?: AbortSignal
+): Promise<ExecutionEventsResponse> {
+  return apiRequest<ExecutionEventsResponse>(
+    `/api/executions/${executionId}/events`,
+    { method: "GET", signal }
+  );
+}
+
+export async function cancelExecution(executionId: string): Promise<ExecutionSession> {
+  return apiRequest<ExecutionSession>(`/api/executions/${executionId}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function retryExecution(
+  executionId: string,
+  payload?: ExecutionRetryPayload
+): Promise<ExecutionSession> {
+  return apiRequest<ExecutionSession>(`/api/executions/${executionId}/retry`, {
+    method: "POST",
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+}
+
+export async function deleteExecution(executionId: string): Promise<void> {
+  return apiRequest<void>(`/api/executions/${executionId}`, { method: "DELETE" });
+}
+
+export async function clearExecutionHistory(): Promise<ExecutionHistoryClearResponse> {
+  return apiRequest<ExecutionHistoryClearResponse>("/api/executions", {
+    method: "DELETE",
+  });
 }

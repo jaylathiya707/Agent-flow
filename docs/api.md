@@ -190,3 +190,33 @@ Delete one owned `ResearchReport` (`204 No Content`, `403` if owned by another u
 
 ### Research → Planner Integration
 `POST /api/planner/generate` accepts optional `research_report_id` (loaded with owner verification) and/or structured `research_context`. The Planner remains `DRAFT` until explicitly approved by the user.
+
+---
+
+## Execution Agent Endpoints (Authenticated & Owner-Scoped)
+
+All execution endpoints require `Authorization: Bearer <access_token>` and enforce `owner_id == current_user.id`. Only `APPROVED` plans or explicitly authorized owned projects/tasks can execute (`DRAFT` or `REJECTED` plans return `409 Conflict`).
+
+### `POST /api/executions/start`
+Validate target ownership/approval, safe tool arguments, path rules, and permissions, then start (or queue) an `ExecutionSession` (`201 Created`, `403` for unauthorized target/permission/traversal, `409` for unapproved plan or active duplicate execution).
+
+### `GET /api/executions`
+Return paginated `ExecutionSessionSummary` items owned by the authenticated user (`status`, `project_id`, `limit` `1..50`, `offset` `>= 0`).
+
+### `GET /api/executions/{execution_id}`
+Return full `ExecutionSessionRead` with task attempts, chronological events, safe tool records, structured outputs, retry counts, and errors (`200 OK`, `403`/`404`).
+
+### `GET /api/executions/{execution_id}/events`
+Return chronological `ExecutionEventsResponse` logs for an owned execution session.
+
+### `POST /api/executions/{execution_id}/cancel`
+Safely cancel a `QUEUED`, `RUNNING`, or `AWAITING_APPROVAL` execution (`200 OK`, `409 Conflict` if already terminal).
+
+### `POST /api/executions/{execution_id}/retry`
+Retry a `FAILED` execution within `retry_count < max_retries` (`409 Conflict` when limit reached), or resume an `AWAITING_APPROVAL`/`QUEUED` session (with optional `human_approved: true` confirmation).
+
+### `DELETE /api/executions/{execution_id}`
+Delete one owned terminal execution (`SUCCEEDED`, `FAILED`, `CANCELLED`) along with its attempts, events, and tool execution records (`204 No Content`, `403`/`404`, `409 Conflict` if `RUNNING` or not terminal). Never deletes `Project`, `Task`, `PlanningSession`, or `ResearchReport` records.
+
+### `DELETE /api/executions`
+Clear all eligible terminal executions owned by the authenticated user (`200 OK`, returns `deleted_count`, `skipped_active_count`, `detail`), leaving active executions and other users' records untouched.

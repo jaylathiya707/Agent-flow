@@ -54,6 +54,17 @@ class ResearchValidationStatus(str, Enum):
     INVALID = "INVALID"
 
 
+class ExecutionStatus(str, Enum):
+    """Lifecycle status of a Phase 6B Execution Agent session and task attempt."""
+
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

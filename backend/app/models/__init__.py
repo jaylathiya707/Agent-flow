@@ -22,11 +22,18 @@ Planned for subsequent phases (intentionally unimplemented):
 
 from app.db.base import Base
 from app.models.enums import (
+    ExecutionStatus,
     PlanStatus,
     PlanValidationStatus,
     ResearchValidationStatus,
     TaskPriority,
     TaskStatus,
+)
+from app.models.execution import (
+    ExecutionEvent,
+    ExecutionSession,
+    ExecutionTaskAttempt,
+    ToolExecutionRecord,
 )
 from app.models.planner import (
     PlanningMilestone,
@@ -55,6 +62,10 @@ PLANNED_MODELS: tuple[str, ...] = (
 
 __all__ = [
     "Base",
+    "ExecutionEvent",
+    "ExecutionSession",
+    "ExecutionStatus",
+    "ExecutionTaskAttempt",
     "PLANNED_MODELS",
     "PlanStatus",
     "PlanValidationStatus",
@@ -69,5 +80,6 @@ __all__ = [
     "Task",
     "TaskPriority",
     "TaskStatus",
+    "ToolExecutionRecord",
     "User",
 ]

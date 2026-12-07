@@ -144,6 +144,11 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 20.0
     planner_max_tasks_limit: int = 30
 
+    # Execution Agent settings (Phase 6B; sandboxed workspace + retry bounds)
+    execution_workspace_root: str | None = None
+    execution_max_file_bytes: int = 65536
+    execution_default_max_retries: int = 3
+
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
         env_file_encoding="utf-8",

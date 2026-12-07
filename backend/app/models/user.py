@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
+    from app.models.execution import ExecutionSession
     from app.models.planner import PlanningSession
     from app.models.project import Project
     from app.models.refresh_session import RefreshSession
@@ -63,6 +64,10 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     research_reports: Mapped[list["ResearchReport"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    execution_sessions: Mapped[list["ExecutionSession"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
     )

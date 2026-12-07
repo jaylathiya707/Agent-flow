@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
+import { ExecutionView } from "./components/ExecutionView";
 import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
 import { ProjectsView } from "./components/ProjectsView";
@@ -10,10 +11,13 @@ import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
   approvePlan,
+  cancelExecution,
   clearAccessToken,
+  clearExecutionHistory,
   clearPlanHistory,
   createProject,
   createTask,
+  deleteExecution,
   deletePlan,
   deleteProject,
   deleteResearchReport,
@@ -21,6 +25,9 @@ import {
   fetchCurrentUser,
   fetchDashboardStats,
   fetchDbHealthStatus,
+  fetchExecutionEvents,
+  fetchExecutionSession,
+  fetchExecutions,
   fetchHealthStatus,
   fetchPlanningHistory,
   fetchPlanningSession,
@@ -33,7 +40,9 @@ import {
   logoutUser,
   refreshSession,
   rejectPlan,
+  retryExecution,
   setSessionExpiredHandler,
+  startExecution,
   updateProject,
   updateTask,
   validatePlan,
@@ -41,6 +50,10 @@ import {
 import type {
   DashboardStats,
   DatabaseHealthResponse,
+  ExecutionRetryPayload,
+  ExecutionSession,
+  ExecutionSessionSummary,
+  ExecutionStartPayload,
   HealthResponse,
   PlanApprovePayload,
   PlanValidationReport,
@@ -62,7 +75,13 @@ import type {
   User,
 } from "./types/api";
 
-type ActiveTab = "dashboard" | "projects" | "tasks" | "research" | "planner";
+type ActiveTab =
+  | "dashboard"
+  | "projects"
+  | "tasks"
+  | "research"
+  | "planner"
+  | "executions";
 
 interface NotificationState {
   type: "success" | "error";
@@ -150,6 +169,18 @@ export function App() {
   const [linkedResearchForPlanner, setLinkedResearchForPlanner] =
     useState<ResearchReport | null>(null);
 
+  // Execution state
+  const [activeExecution, setActiveExecution] = useState<ExecutionSession | null>(null);
+  const [executionHistory, setExecutionHistory] = useState<ExecutionSessionSummary[]>([]);
+  const [executionHistoryLoading, setExecutionHistoryLoading] = useState(false);
+  const [executionStarting, setExecutionStarting] = useState(false);
+  const [executionCancelling, setExecutionCancelling] = useState(false);
+  const [executionRetrying, setExecutionRetrying] = useState(false);
+  const [executionDeletingId, setExecutionDeletingId] = useState<string | null>(null);
+  const [executionClearingHistory, setExecutionClearingHistory] = useState(false);
+  const [executionRefreshingEvents, setExecutionRefreshingEvents] = useState(false);
+  const [executionError, setExecutionError] = useState<string | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -175,6 +206,11 @@ export function App() {
     setResearchDeletingId(null);
     setResearchError(null);
     setLinkedResearchForPlanner(null);
+    setActiveExecution(null);
+    setExecutionHistory([]);
+    setExecutionDeletingId(null);
+    setExecutionClearingHistory(false);
+    setExecutionError(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -385,6 +421,21 @@ export function App() {
     }
   }, []);
 
+  const loadExecutions = useCallback(async (signal?: AbortSignal) => {
+    setExecutionHistoryLoading(true);
+    try {
+      const data = await fetchExecutions({ limit: 30 }, signal);
+      setExecutionHistory(data.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setExecutionError(err instanceof Error ? err.message : "Failed to load execution history");
+    } finally {
+      setExecutionHistoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -392,8 +443,9 @@ export function App() {
     const controller = new AbortController();
     void loadPlanHistory(controller.signal);
     void loadResearchHistory(controller.signal);
+    void loadExecutions(controller.signal);
     return () => controller.abort();
-  }, [currentUser, loadPlanHistory, loadResearchHistory]);
+  }, [currentUser, loadPlanHistory, loadResearchHistory, loadExecutions]);
 
   const refreshWorkspace = useCallback(async () => {
     await Promise.all([
@@ -402,8 +454,17 @@ export function App() {
       loadTasks(),
       loadPlanHistory(),
       loadResearchHistory(),
+      loadExecutions(),
     ]);
-  }, [loadStats, loadProjects, projectSearch, loadTasks, loadPlanHistory, loadResearchHistory]);
+  }, [
+    loadStats,
+    loadProjects,
+    projectSearch,
+    loadTasks,
+    loadPlanHistory,
+    loadResearchHistory,
+    loadExecutions,
+  ]);
 
   const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
     setPlanGenerating(true);
@@ -635,6 +696,142 @@ export function App() {
     );
   };
 
+  const handleStartExecution = async (payload: ExecutionStartPayload) => {
+    setExecutionStarting(true);
+    setExecutionError(null);
+    try {
+      const created = await startExecution(payload);
+      setActiveExecution(created);
+      await loadExecutions();
+      notify(
+        created.status === "FAILED" ? "error" : "success",
+        created.status === "AWAITING_APPROVAL"
+          ? "Execution paused awaiting explicit human approval."
+          : created.status === "FAILED"
+            ? `Execution failed: ${created.error_message ?? "see error details."}`
+            : `Execution completed with status ${created.status}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to start execution.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionStarting(false);
+    }
+  };
+
+  const handleSelectExecution = async (executionId: string) => {
+    setExecutionError(null);
+    try {
+      const loaded = await fetchExecutionSession(executionId);
+      setActiveExecution(loaded);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to load execution session.";
+      setExecutionError(message);
+      notify("error", message);
+    }
+  };
+
+  const handleRefreshExecutionEvents = async (executionId: string) => {
+    setExecutionRefreshingEvents(true);
+    setExecutionError(null);
+    try {
+      const res = await fetchExecutionEvents(executionId);
+      setActiveExecution((prev) =>
+        prev && prev.id === executionId
+          ? { ...prev, status: res.status, events: res.events }
+          : prev
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to refresh execution logs.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionRefreshingEvents(false);
+    }
+  };
+
+  const handleCancelExecution = async (executionId: string) => {
+    setExecutionCancelling(true);
+    setExecutionError(null);
+    try {
+      const cancelled = await cancelExecution(executionId);
+      setActiveExecution(cancelled);
+      await loadExecutions();
+      notify("success", "Execution session cancelled safely.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to cancel execution.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionCancelling(false);
+    }
+  };
+
+  const handleRetryExecution = async (
+    executionId: string,
+    payload?: ExecutionRetryPayload
+  ) => {
+    setExecutionRetrying(true);
+    setExecutionError(null);
+    try {
+      const retried = await retryExecution(executionId, payload);
+      setActiveExecution(retried);
+      await loadExecutions();
+      notify(
+        retried.status === "FAILED" ? "error" : "success",
+        `Execution finished with status ${retried.status}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to retry execution.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionRetrying(false);
+    }
+  };
+
+  const handleDeleteExecution = async (executionId: string) => {
+    setExecutionDeletingId(executionId);
+    setExecutionError(null);
+    try {
+      await deleteExecution(executionId);
+      setActiveExecution((prev) => (prev?.id === executionId ? null : prev));
+      await loadExecutions();
+      notify("success", "Execution record deleted.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to delete execution record.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionDeletingId(null);
+    }
+  };
+
+  const handleClearExecutionHistory = async () => {
+    setExecutionClearingHistory(true);
+    setExecutionError(null);
+    try {
+      const result = await clearExecutionHistory();
+      setActiveExecution((prev) =>
+        prev &&
+        (prev.status === "SUCCEEDED" ||
+          prev.status === "FAILED" ||
+          prev.status === "CANCELLED")
+          ? null
+          : prev
+      );
+      await loadExecutions();
+      notify("success", result.detail);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to clear execution history.";
+      setExecutionError(message);
+      notify("error", message);
+    } finally {
+      setExecutionClearingHistory(false);
+    }
+  };
+
   const handleAuthenticated = async (user: User) => {
     setAuthBanner(null);
     setCurrentUser(user);
@@ -832,6 +1029,7 @@ export function App() {
                   { id: "tasks", label: "Tasks" },
                   { id: "research", label: "Research" },
                   { id: "planner", label: "Planner" },
+                  { id: "executions", label: "Executions" },
                 ] as const
               ).map((item) => (
                 <button
@@ -1075,11 +1273,36 @@ export function App() {
             }}
           />
         )}
+
+        {activeTab === "executions" && (
+          <ExecutionView
+            activeExecution={activeExecution}
+            history={executionHistory}
+            approvedPlans={planHistory.filter((item) => item.status === "APPROVED")}
+            projects={projects}
+            tasks={tasks}
+            historyLoading={executionHistoryLoading}
+            starting={executionStarting}
+            cancelling={executionCancelling}
+            retrying={executionRetrying}
+            deletingExecutionId={executionDeletingId}
+            clearingHistory={executionClearingHistory}
+            refreshingEvents={executionRefreshingEvents}
+            error={executionError}
+            onStartExecution={handleStartExecution}
+            onSelectExecution={handleSelectExecution}
+            onRefreshEvents={handleRefreshExecutionEvents}
+            onCancelExecution={handleCancelExecution}
+            onRetryExecution={handleRetryExecution}
+            onDeleteExecution={handleDeleteExecution}
+            onClearHistory={handleClearExecutionHistory}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 6A Research & Intelligent Planner Workspace
+        AgentFlow • Phase 6B Research, Planner & Execution Workspace
       </footer>
 
       {/* Modals */}

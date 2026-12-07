@@ -7,6 +7,19 @@ from app.schemas.auth import (
     UserRegisterRequest,
 )
 from app.schemas.dashboard import DashboardStatsResponse
+from app.schemas.execution import (
+    ExecutionEventRead,
+    ExecutionEventsResponse,
+    ExecutionHistoryClearResponse,
+    ExecutionListResponse,
+    ExecutionRetryRequest,
+    ExecutionSessionRead,
+    ExecutionSessionSummary,
+    ExecutionStartRequest,
+    ExecutionTaskAttemptRead,
+    ExecutionTaskOverride,
+    ToolExecutionRecordRead,
+)
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
 from app.schemas.planner import (
     PlanApproveRequest,
@@ -47,6 +60,16 @@ __all__ = [
     "AuthMessageResponse",
     "DashboardStatsResponse",
     "DatabaseHealthResponse",
+    "ExecutionEventRead",
+    "ExecutionEventsResponse",
+    "ExecutionHistoryClearResponse",
+    "ExecutionListResponse",
+    "ExecutionRetryRequest",
+    "ExecutionSessionRead",
+    "ExecutionSessionSummary",
+    "ExecutionStartRequest",
+    "ExecutionTaskAttemptRead",
+    "ExecutionTaskOverride",
     "HealthResponse",
     "PlanApproveRequest",
     "PlanApproveResponse",
@@ -74,6 +97,7 @@ __all__ = [
     "TaskRead",
     "TaskUpdate",
     "TokenResponse",
+    "ToolExecutionRecordRead",
     "UserCreate",
     "UserLoginRequest",
     "UserRead",

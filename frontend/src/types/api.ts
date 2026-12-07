@@ -372,3 +372,156 @@ export interface ResearchGeneratePayload {
   constraints?: string | null;
   preferred_tech_stack?: string | null;
 }
+
+export type ExecutionStatus =
+  | "QUEUED"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "FAILED"
+  | "CANCELLED"
+  | "AWAITING_APPROVAL";
+
+export type ToolPermission = "COMPUTE" | "TRANSFORM" | "READ" | "WRITE";
+
+export interface ToolDefinitionMetadata {
+  name: string;
+  description: string;
+  permission: ToolPermission;
+  requires_approval: boolean;
+}
+
+export interface ExecutionTaskAttempt {
+  id: string;
+  execution_id: string;
+  task_id: string | null;
+  task_title: string;
+  attempt_number: number;
+  execution_order: number;
+  status: ExecutionStatus;
+  tool_name: string | null;
+  tool_input: Record<string, unknown>;
+  tool_output: Record<string, unknown>;
+  structured_output: Record<string, unknown>;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExecutionEvent {
+  id: string;
+  execution_id: string;
+  attempt_id: string | null;
+  sequence_no: number;
+  level: string;
+  event_type: string;
+  message: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ToolExecutionRecord {
+  id: string;
+  execution_id: string;
+  attempt_id: string | null;
+  tool_name: string;
+  permission: string;
+  requires_approval: boolean;
+  human_approved: boolean;
+  success: boolean;
+  arguments: Record<string, unknown>;
+  output: Record<string, unknown>;
+  error_message: string | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface ExecutionSessionSummary {
+  id: string;
+  owner_id: string;
+  project_id: string;
+  project_name: string | null;
+  planning_session_id: string | null;
+  task_id: string | null;
+  status: ExecutionStatus;
+  retry_count: number;
+  max_retries: number;
+  total_tasks: number;
+  completed_tasks: number;
+  human_approved: boolean;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExecutionSession {
+  id: string;
+  owner_id: string;
+  project_id: string;
+  project_name: string | null;
+  planning_session_id: string | null;
+  task_id: string | null;
+  status: ExecutionStatus;
+  granted_permissions: string[];
+  human_approved: boolean;
+  cancel_requested: boolean;
+  retry_count: number;
+  max_retries: number;
+  total_tasks: number;
+  completed_tasks: number;
+  structured_output: Record<string, unknown>;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  attempts: ExecutionTaskAttempt[];
+  events: ExecutionEvent[];
+  tool_records: ToolExecutionRecord[];
+  available_tools: ToolDefinitionMetadata[];
+}
+
+export interface ExecutionListResponse {
+  items: ExecutionSessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ExecutionEventsResponse {
+  execution_id: string;
+  status: ExecutionStatus;
+  events: ExecutionEvent[];
+  total: number;
+}
+
+export interface ExecutionTaskOverride {
+  task_id?: string | null;
+  tool_name?: string | null;
+  tool_arguments?: Record<string, unknown>;
+  requires_human_approval?: boolean | null;
+}
+
+export interface ExecutionStartPayload {
+  planning_session_id?: string | null;
+  project_id?: string | null;
+  task_id?: string | null;
+  task_overrides?: ExecutionTaskOverride[] | null;
+  granted_permissions?: ToolPermission[];
+  human_approved?: boolean;
+  max_retries?: number;
+}
+
+export interface ExecutionRetryPayload {
+  human_approved?: boolean | null;
+  task_overrides?: ExecutionTaskOverride[] | null;
+}
+
+export interface ExecutionHistoryClearResponse {
+  deleted_count: number;
+  skipped_active_count: number;
+  detail: string;
+}
