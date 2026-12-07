@@ -28,6 +28,12 @@ from app.schemas.project import (
     ProjectRead,
     ProjectUpdate,
 )
+from app.schemas.research import (
+    ResearchGenerateRequest,
+    ResearchHistoryResponse,
+    ResearchReportRead,
+    ResearchReportSummary,
+)
 from app.schemas.task import (
     ProjectTaskCreate,
     TaskCreate,
@@ -59,6 +65,10 @@ __all__ = [
     "ProjectRead",
     "ProjectTaskCreate",
     "ProjectUpdate",
+    "ResearchGenerateRequest",
+    "ResearchHistoryResponse",
+    "ResearchReportRead",
+    "ResearchReportSummary",
     "TaskCreate",
     "TaskListResponse",
     "TaskRead",

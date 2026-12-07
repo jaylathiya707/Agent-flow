@@ -5,6 +5,7 @@ import { DashboardView } from "./components/DashboardView";
 import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
 import { ProjectsView } from "./components/ProjectsView";
+import { ResearchView } from "./components/ResearchView";
 import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
@@ -15,6 +16,7 @@ import {
   createTask,
   deletePlan,
   deleteProject,
+  deleteResearchReport,
   deleteTask,
   fetchCurrentUser,
   fetchDashboardStats,
@@ -23,8 +25,11 @@ import {
   fetchPlanningHistory,
   fetchPlanningSession,
   fetchProjects,
+  fetchResearchHistory,
+  fetchResearchReport,
   fetchTasks,
   generatePlan,
+  generateResearch,
   logoutUser,
   refreshSession,
   rejectPlan,
@@ -46,6 +51,9 @@ import type {
   Project,
   ProjectCreatePayload,
   ProjectUpdatePayload,
+  ResearchGeneratePayload,
+  ResearchReport,
+  ResearchReportSummary,
   Task,
   TaskCreatePayload,
   TaskPriority,
@@ -54,7 +62,7 @@ import type {
   User,
 } from "./types/api";
 
-type ActiveTab = "dashboard" | "projects" | "tasks" | "planner";
+type ActiveTab = "dashboard" | "projects" | "tasks" | "research" | "planner";
 
 interface NotificationState {
   type: "success" | "error";
@@ -132,6 +140,16 @@ export function App() {
   const [planClearingHistory, setPlanClearingHistory] = useState(false);
   const [plannerError, setPlannerError] = useState<string | null>(null);
 
+  // Research state
+  const [activeResearch, setActiveResearch] = useState<ResearchReport | null>(null);
+  const [researchHistory, setResearchHistory] = useState<ResearchReportSummary[]>([]);
+  const [researchHistoryLoading, setResearchHistoryLoading] = useState(false);
+  const [researchGenerating, setResearchGenerating] = useState(false);
+  const [researchDeletingId, setResearchDeletingId] = useState<string | null>(null);
+  const [researchError, setResearchError] = useState<string | null>(null);
+  const [linkedResearchForPlanner, setLinkedResearchForPlanner] =
+    useState<ResearchReport | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -152,6 +170,11 @@ export function App() {
     setPlanDeletingId(null);
     setPlanClearingHistory(false);
     setPlannerError(null);
+    setActiveResearch(null);
+    setResearchHistory([]);
+    setResearchDeletingId(null);
+    setResearchError(null);
+    setLinkedResearchForPlanner(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -347,14 +370,30 @@ export function App() {
     return () => controller.abort();
   }, [currentUser, loadTasks]);
 
+  const loadResearchHistory = useCallback(async (signal?: AbortSignal) => {
+    setResearchHistoryLoading(true);
+    try {
+      const data = await fetchResearchHistory({ limit: 30 }, signal);
+      setResearchHistory(data.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setResearchError(err instanceof Error ? err.message : "Failed to load research history");
+    } finally {
+      setResearchHistoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
     }
     const controller = new AbortController();
     void loadPlanHistory(controller.signal);
+    void loadResearchHistory(controller.signal);
     return () => controller.abort();
-  }, [currentUser, loadPlanHistory]);
+  }, [currentUser, loadPlanHistory, loadResearchHistory]);
 
   const refreshWorkspace = useCallback(async () => {
     await Promise.all([
@@ -362,8 +401,9 @@ export function App() {
       loadProjects(projectSearch),
       loadTasks(),
       loadPlanHistory(),
+      loadResearchHistory(),
     ]);
-  }, [loadStats, loadProjects, projectSearch, loadTasks, loadPlanHistory]);
+  }, [loadStats, loadProjects, projectSearch, loadTasks, loadPlanHistory, loadResearchHistory]);
 
   const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
     setPlanGenerating(true);
@@ -526,6 +566,73 @@ export function App() {
     } finally {
       setPlanClearingHistory(false);
     }
+  };
+
+  const handleGenerateResearch = async (payload: ResearchGeneratePayload) => {
+    setResearchGenerating(true);
+    setResearchError(null);
+    try {
+      const created = await generateResearch(payload);
+      setActiveResearch(created);
+      await loadResearchHistory();
+      notify(
+        "success",
+        created.is_fallback
+          ? `Research report "${created.report_title}" generated using offline fallback.`
+          : `Research report "${created.report_title}" generated via ${created.generation_provider}.`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to generate research report.";
+      setResearchError(message);
+      notify("error", message);
+    } finally {
+      setResearchGenerating(false);
+    }
+  };
+
+  const handleSelectResearch = async (researchId: string) => {
+    setResearchError(null);
+    try {
+      const loaded = await fetchResearchReport(researchId);
+      setActiveResearch(loaded);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to load selected research report.";
+      setResearchError(message);
+      notify("error", message);
+    }
+  };
+
+  const handleDeleteResearch = async (researchId: string) => {
+    const targetTitle =
+      researchHistory.find((item) => item.id === researchId)?.report_title ??
+      (activeResearch?.id === researchId ? activeResearch.report_title : null);
+    setResearchDeletingId(researchId);
+    setResearchError(null);
+    try {
+      await deleteResearchReport(researchId);
+      setResearchHistory((prev) => prev.filter((item) => item.id !== researchId));
+      setActiveResearch((prev) => (prev?.id === researchId ? null : prev));
+      setLinkedResearchForPlanner((prev) => (prev?.id === researchId ? null : prev));
+      notify(
+        "success",
+        targetTitle ? `Deleted research report "${targetTitle}".` : "Research report deleted."
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to delete research report.";
+      setResearchError(message);
+      notify("error", message);
+    } finally {
+      setResearchDeletingId(null);
+    }
+  };
+
+  const handleSendResearchToPlanner = (report: ResearchReport) => {
+    setLinkedResearchForPlanner(report);
+    setActiveTab("planner");
+    notify(
+      "success",
+      `Attached research "${report.report_title}" to Planner. Click Generate Plan when ready.`
+    );
   };
 
   const handleAuthenticated = async (user: User) => {
@@ -723,6 +830,7 @@ export function App() {
                   { id: "dashboard", label: "Dashboard" },
                   { id: "projects", label: "Projects" },
                   { id: "tasks", label: "Tasks" },
+                  { id: "research", label: "Research" },
                   { id: "planner", label: "Planner" },
                 ] as const
               ).map((item) => (
@@ -924,10 +1032,26 @@ export function App() {
           />
         )}
 
+        {activeTab === "research" && (
+          <ResearchView
+            activeReport={activeResearch}
+            history={researchHistory}
+            historyLoading={researchHistoryLoading}
+            generating={researchGenerating}
+            deletingId={researchDeletingId}
+            error={researchError}
+            onGenerate={handleGenerateResearch}
+            onSelectReport={handleSelectResearch}
+            onDeleteReport={handleDeleteResearch}
+            onSendToPlanner={handleSendResearchToPlanner}
+          />
+        )}
+
         {activeTab === "planner" && (
           <PlannerView
             activePlan={activePlan}
             history={planHistory}
+            linkedResearch={linkedResearchForPlanner}
             historyLoading={planHistoryLoading}
             generating={planGenerating}
             validating={planValidating}
@@ -943,6 +1067,7 @@ export function App() {
             onReject={handleRejectPlan}
             onDeletePlan={handleDeletePlan}
             onClearHistory={handleClearPlanHistory}
+            onClearLinkedResearch={() => setLinkedResearchForPlanner(null)}
             onOpenApprovedProject={(projectId) => {
               setSelectedProjectId(projectId);
               setTaskOffset(0);
@@ -954,7 +1079,7 @@ export function App() {
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 5 Intelligent Planner Workspace
+        AgentFlow • Phase 6A Research & Intelligent Planner Workspace
       </footer>
 
       {/* Modals */}

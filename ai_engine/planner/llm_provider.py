@@ -43,6 +43,18 @@ class LLMProvider(ABC):
     ) -> dict[str, Any]:
         """Generate a raw JSON object matching the planner schema."""
 
+    def generate_structured_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Generate a raw JSON object from an arbitrary system + user prompt."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement generate_structured_json()."
+        )
+
 
 class NullLLMProvider(LLMProvider):
     """Offline placeholder provider used when no external LLM is configured."""
@@ -55,6 +67,17 @@ class NullLLMProvider(LLMProvider):
         prompt: str,
         *,
         max_tasks: int,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        raise LLMNotConfiguredError(
+            "External LLM provider is disabled or API key is not configured."
+        )
+
+    def generate_structured_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
         timeout_seconds: float,
     ) -> dict[str, Any]:
         raise LLMNotConfiguredError(
@@ -99,11 +122,11 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self.model_name = model_name
         self.provider_name = provider_name
 
-    def generate_structured_plan(
+    def generate_structured_json(
         self,
-        prompt: str,
         *,
-        max_tasks: int,
+        system_prompt: str,
+        user_prompt: str,
         timeout_seconds: float,
     ) -> dict[str, Any]:
         """Call chat completions with JSON output and handle failures safely."""
@@ -117,19 +140,8 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
             "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are AgentFlow Planner. Output strictly valid JSON with "
-                        "plan_title, plan_summary, objective, goal_analysis, milestones, "
-                        f"tasks (a sensible non-duplicate count between 1 and {max_tasks} "
-                        "scaled to goal complexity; each task with temp_id, title, "
-                        "description, priority [LOW|MEDIUM|HIGH|URGENT], estimated_hours, "
-                        "milestone_key, dependencies, execution_order, "
-                        "requires_human_approval, subtasks), risks, and assumptions."
-                    ),
-                },
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
             ],
         }
 
@@ -156,6 +168,29 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             raise LLMMalformedOutputError("LLM returned empty message content.")
 
         return _extract_json_object(content)
+
+    def generate_structured_plan(
+        self,
+        prompt: str,
+        *,
+        max_tasks: int,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Call chat completions with JSON output for Planner task generation."""
+        system_prompt = (
+            "You are AgentFlow Planner. Output strictly valid JSON with "
+            "plan_title, plan_summary, objective, goal_analysis, milestones, "
+            f"tasks (a sensible non-duplicate count between 1 and {max_tasks} "
+            "scaled to goal complexity; each task with temp_id, title, "
+            "description, priority [LOW|MEDIUM|HIGH|URGENT], estimated_hours, "
+            "milestone_key, dependencies, execution_order, "
+            "requires_human_approval, subtasks), risks, and assumptions."
+        )
+        return self.generate_structured_json(
+            system_prompt=system_prompt,
+            user_prompt=prompt,
+            timeout_seconds=timeout_seconds,
+        )
 
 
 def build_llm_provider(

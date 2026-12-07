@@ -33,6 +33,12 @@ from app.services.project_service import (
     list_projects,
     update_project,
 )
+from app.services.research_service import (
+    delete_research_report,
+    generate_and_save_research,
+    get_research_report,
+    list_research_history,
+)
 from app.services.task_service import (
     create_task,
     delete_task,
@@ -56,14 +62,18 @@ __all__ = [
     "create_task",
     "delete_planning_session",
     "delete_project",
+    "delete_research_report",
     "delete_task",
     "generate_and_save_plan",
+    "generate_and_save_research",
     "get_dashboard_stats",
     "get_planning_session",
     "get_project",
+    "get_research_report",
     "get_task",
     "list_planning_history",
     "list_projects",
+    "list_research_history",
     "list_tasks",
     "logout_session",
     "refresh_auth_session",

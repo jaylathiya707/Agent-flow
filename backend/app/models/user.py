@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from app.models.planner import PlanningSession
     from app.models.project import Project
     from app.models.refresh_session import RefreshSession
+    from app.models.research import ResearchReport
     from app.models.task import Task
 
 
@@ -58,6 +59,10 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     planning_sessions: Mapped[list["PlanningSession"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    research_reports: Mapped[list["ResearchReport"]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
     )

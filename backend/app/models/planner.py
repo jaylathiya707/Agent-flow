@@ -24,6 +24,7 @@ from app.models.enums import PlanStatus, PlanValidationStatus, TaskPriority
 
 if TYPE_CHECKING:
     from app.models.project import Project
+    from app.models.research import ResearchReport
     from app.models.task import Task
     from app.models.user import User
 
@@ -47,6 +48,12 @@ class PlanningSession(Base, TimestampMixin):
     approved_project_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    research_report_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("research_reports.id", ondelete="SET NULL"),
         index=True,
         nullable=True,
     )
@@ -107,6 +114,9 @@ class PlanningSession(Base, TimestampMixin):
 
     owner: Mapped["User"] = relationship(back_populates="planning_sessions")
     approved_project: Mapped["Project | None"] = relationship()
+    research_report: Mapped["ResearchReport | None"] = relationship(
+        back_populates="planning_sessions",
+    )
     milestones: Mapped[list["PlanningMilestone"]] = relationship(
         back_populates="session",
         cascade="all, delete-orphan",

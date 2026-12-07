@@ -12,6 +12,7 @@ from ai_engine.planner.schemas import (
     PlannerMilestone,
     PlannerSubtask,
     PriorityLiteral,
+    ResearchContextInput,
 )
 from app.models.enums import PlanStatus, PlanValidationStatus
 
@@ -23,6 +24,8 @@ class PlannerGenerateRequest(BaseModel):
     constraints: str | None = Field(default=None, max_length=1000)
     preferred_tech_stack: str | None = Field(default=None, max_length=255)
     max_tasks: int = Field(default=12, ge=1, le=30)
+    research_report_id: uuid.UUID | None = None
+    research_context: ResearchContextInput | None = None
 
     @field_validator("goal")
     @classmethod
@@ -72,6 +75,7 @@ class PlanningSessionSummary(BaseModel):
     id: uuid.UUID
     owner_id: uuid.UUID
     approved_project_id: uuid.UUID | None = None
+    research_report_id: uuid.UUID | None = None
     goal: str
     max_tasks: int
     plan_title: str
@@ -93,6 +97,7 @@ class PlanningSessionRead(BaseModel):
     id: uuid.UUID
     owner_id: uuid.UUID
     approved_project_id: uuid.UUID | None = None
+    research_report_id: uuid.UUID | None = None
     goal: str
     constraints: str | None = None
     preferred_tech_stack: str | None = None

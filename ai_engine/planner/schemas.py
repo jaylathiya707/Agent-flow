@@ -90,3 +90,23 @@ class PlannerGenerationResult(BaseModel):
     model_name: str | None = None
     is_fallback: bool
     fallback_reason: str | None = None
+
+
+class ResearchContextInput(BaseModel):
+    """Optional structured research output passed into PlannerAgent."""
+
+    research_report_id: str | None = None
+    report_title: str | None = None
+    domain: str | None = None
+    executive_summary: str | None = None
+    functional_requirements: list[str] = Field(default_factory=list)
+    technical_requirements: list[str] = Field(default_factory=list)
+    non_functional_requirements: list[str] = Field(default_factory=list)
+    recommended_technologies: list[str] = Field(default_factory=list)
+    implementation_challenges: list[str] = Field(default_factory=list)
+    technical_risks: list[str] = Field(default_factory=list)
+    recommended_phases: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    planner_hints: list[str] = Field(default_factory=list)
+    is_fallback: bool = True

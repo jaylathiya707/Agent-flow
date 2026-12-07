@@ -46,6 +46,14 @@ class PlanValidationStatus(str, Enum):
     INVALID = "INVALID"
 
 
+class ResearchValidationStatus(str, Enum):
+    """Validation outcome for a generated research report."""
+
+    VALID = "VALID"
+    REPAIRED = "REPAIRED"
+    INVALID = "INVALID"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

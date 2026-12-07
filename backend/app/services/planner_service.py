@@ -57,6 +57,7 @@ from app.services.exceptions import (  # noqa: E402
     ResourceNotFoundError,
     ServiceDatabaseError,
 )
+from app.services import research_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ def _serialize_planning_session(session: PlanningSession) -> PlanningSessionRead
         id=session.id,
         owner_id=session.owner_id,
         approved_project_id=session.approved_project_id,
+        research_report_id=session.research_report_id,
         goal=session.goal,
         constraints=session.constraints,
         preferred_tech_stack=session.preferred_tech_stack,
@@ -184,6 +186,18 @@ def generate_and_save_plan(
         )
 
     planner_agent = agent or _build_default_planner_agent()
+    research_context = payload.research_context
+    if payload.research_report_id is not None:
+        owned_report = research_service.get_owned_report_or_raise(
+            db,
+            payload.research_report_id,
+            owner_id,
+        )
+        if research_context is None:
+            research_context = research_service.build_planner_context_from_report(
+                owned_report
+            )
+
     result = planner_agent.generate_plan(
         payload.goal,
         constraints=payload.constraints,
@@ -191,11 +205,13 @@ def generate_and_save_plan(
         max_tasks=payload.max_tasks,
         max_tasks_limit=settings.planner_max_tasks_limit,
         timeout_seconds=settings.llm_timeout_seconds,
+        research_context=research_context,
     )
     plan = result.plan
 
     session = PlanningSession(
         owner_id=owner_id,
+        research_report_id=payload.research_report_id,
         goal=payload.goal,
         constraints=payload.constraints,
         preferred_tech_stack=payload.preferred_tech_stack,
@@ -316,6 +332,7 @@ def list_planning_history(
             id=ps.id,
             owner_id=ps.owner_id,
             approved_project_id=ps.approved_project_id,
+            research_report_id=ps.research_report_id,
             goal=ps.goal,
             max_tasks=ps.max_tasks,
             plan_title=ps.plan_title,

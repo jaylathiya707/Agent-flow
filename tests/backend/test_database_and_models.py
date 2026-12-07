@@ -99,7 +99,14 @@ def test_alembic_migrations_models_and_db_health(
     with session_factory() as db:
         inspector = inspect(db.bind)
         tables = set(inspector.get_table_names())
-        assert {"users", "projects", "tasks", "alembic_version"}.issubset(tables)
+        assert {
+            "users",
+            "projects",
+            "tasks",
+            "planning_sessions",
+            "research_reports",
+            "alembic_version",
+        }.issubset(tables)
 
         # Create User -> Project -> Task and validate relationships + UTC timestamps
         user = User(email="architect@agentflow.dev", full_name="Senior Architect")
@@ -173,10 +180,11 @@ def test_alembic_revision_ids_fit_version_column_and_chain_is_valid() -> None:
     script = ScriptDirectory.from_config(cfg)
 
     heads = script.get_heads()
-    assert heads == ["0004_phase5_planner_tables"]
+    assert heads == ["0005_phase6a_research_reports"]
 
     revisions = list(script.walk_revisions())
     assert [(rev.revision, rev.down_revision) for rev in revisions] == [
+        ("0005_phase6a_research_reports", "0004_phase5_planner_tables"),
         ("0004_phase5_planner_tables", "0003_phase4_auth_sessions"),
         ("0003_phase4_auth_sessions", "0002_phase3_due_date"),
         ("0002_phase3_due_date", "0001_initial_core_models"),

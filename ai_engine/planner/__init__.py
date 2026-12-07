@@ -29,6 +29,7 @@ from ai_engine.planner.schemas import (
     PlannerMilestone,
     PlannerSubtask,
     PlannerTask,
+    ResearchContextInput,
 )
 from ai_engine.planner.task_decomposer import TaskDecomposer
 
@@ -56,6 +57,7 @@ __all__ = [
     "PlannerSubtask",
     "PlannerTask",
     "PriorityEngine",
+    "ResearchContextInput",
     "TaskDecomposer",
     "build_llm_provider",
 ]

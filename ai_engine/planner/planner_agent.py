@@ -18,6 +18,7 @@ from ai_engine.planner.schemas import (
     GoalAnalysis,
     PlanValidationReport,
     PlannerGenerationResult,
+    ResearchContextInput,
 )
 from ai_engine.planner.task_decomposer import TaskDecomposer
 
@@ -45,7 +46,11 @@ class PlannerAgent:
         self._validator = plan_validator or PlanValidator(self._dep_analyzer)
 
     @staticmethod
-    def _build_risks(analysis: GoalAnalysis) -> list[str]:
+    def _build_risks(
+        analysis: GoalAnalysis,
+        *,
+        research_context: ResearchContextInput | None = None,
+    ) -> list[str]:
         risks = [
             "Scope creep if unclarified functional details are discovered mid-implementation.",
             "Integration regressions without isolated automated test coverage.",
@@ -59,6 +64,14 @@ class PlannerAgent:
             risks.append(
                 "Insufficient ownership or role checks could expose cross-user data (IDOR/BOLA)."
             )
+        if research_context:
+            for item in research_context.technical_risks:
+                if item.strip() and item.strip() not in risks:
+                    risks.append(item.strip())
+            for challenge in research_context.implementation_challenges[:3]:
+                text = f"Implementation challenge: {challenge.strip()}"
+                if challenge.strip() and text not in risks:
+                    risks.append(text)
         return risks
 
     def _generate_deterministic(
@@ -69,6 +82,7 @@ class PlannerAgent:
         preferred_tech_stack: str | None,
         max_tasks: int,
         fallback_reason: str | None,
+        research_context: ResearchContextInput | None = None,
     ) -> PlannerGenerationResult:
         milestones, tasks = self._task_decomposer.decompose(
             analysis,
@@ -88,6 +102,10 @@ class PlannerAgent:
             f"{len(milestones)} milestones for {analysis.domain} "
             f"(~{total_hours}h approximate effort)."
         )
+        if research_context and research_context.report_title:
+            plan_summary += (
+                f" Informed by research report '{research_context.report_title}'."
+            )
 
         candidate = GeneratedPlanData(
             plan_title=plan_title,
@@ -97,7 +115,7 @@ class PlannerAgent:
             milestones=milestones,
             tasks=ordered_tasks,
             execution_sequence=execution_sequence,
-            risks=self._build_risks(analysis),
+            risks=self._build_risks(analysis, research_context=research_context),
             assumptions=analysis.assumptions,
             effort_note=effort_note,
             total_estimated_hours=total_hours,
@@ -128,6 +146,7 @@ class PlannerAgent:
         max_tasks: int = 12,
         max_tasks_limit: int = 30,
         timeout_seconds: float = 20.0,
+        research_context: ResearchContextInput | dict[str, Any] | None = None,
     ) -> PlannerGenerationResult:
         """Generate and validate a complete execution plan from a user goal."""
         if max_tasks < 1 or max_tasks > max_tasks_limit:
@@ -135,10 +154,21 @@ class PlannerAgent:
                 f"max_tasks must be between 1 and {max_tasks_limit} (got {max_tasks})."
             )
 
+        parsed_research = (
+            research_context
+            if isinstance(research_context, ResearchContextInput)
+            else (
+                ResearchContextInput.model_validate(research_context)
+                if research_context is not None
+                else None
+            )
+        )
+
         analysis = self._goal_analyzer.analyze(
             goal,
             constraints=constraints,
             preferred_tech_stack=preferred_tech_stack,
+            research_context=parsed_research,
         )
 
         fallback_reason: str | None = None
@@ -150,6 +180,16 @@ class PlannerAgent:
                 f"Preferred Stack: {preferred_tech_stack or 'None specified'}\n"
                 f"Max Tasks: {max_tasks}\n"
             )
+            if parsed_research is not None:
+                prompt += (
+                    "\nResearch Context:\n"
+                    f"- Summary: {parsed_research.executive_summary or 'N/A'}\n"
+                    f"- Recommended Technologies: {'; '.join(parsed_research.recommended_technologies[:6]) or 'N/A'}\n"
+                    f"- Challenges: {'; '.join(parsed_research.implementation_challenges[:4]) or 'N/A'}\n"
+                    f"- Risks: {'; '.join(parsed_research.technical_risks[:4]) or 'N/A'}\n"
+                    f"- Phases: {'; '.join(parsed_research.recommended_phases[:4]) or 'N/A'}\n"
+                    f"- Planner Hints: {'; '.join(parsed_research.planner_hints[:4]) or 'N/A'}\n"
+                )
             try:
                 raw_llm_plan = self._llm_provider.generate_structured_plan(
                     prompt,
@@ -189,6 +229,7 @@ class PlannerAgent:
             preferred_tech_stack=preferred_tech_stack,
             max_tasks=max_tasks,
             fallback_reason=fallback_reason,
+            research_context=parsed_research,
         )
 
     def validate_proposed_plan(

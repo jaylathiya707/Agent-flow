@@ -16,6 +16,9 @@ import type {
   ProjectListResponse,
   ProjectUpdatePayload,
   RegisterPayload,
+  ResearchGeneratePayload,
+  ResearchHistoryResponse,
+  ResearchReport,
   Task,
   TaskCreatePayload,
   TaskListResponse,
@@ -414,4 +417,41 @@ export async function clearPlanHistory(): Promise<PlanningHistoryClearResponse> 
   return apiRequest<PlanningHistoryClearResponse>("/api/planner/history", {
     method: "DELETE",
   });
+}
+
+export async function generateResearch(
+  payload: ResearchGeneratePayload
+): Promise<ResearchReport> {
+  return apiRequest<ResearchReport>("/api/research/generate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchResearchHistory(
+  params: { limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<ResearchHistoryResponse> {
+  return apiRequest<ResearchHistoryResponse>(
+    "/api/research/history",
+    { method: "GET", signal },
+    {
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchResearchReport(
+  researchId: string,
+  signal?: AbortSignal
+): Promise<ResearchReport> {
+  return apiRequest<ResearchReport>(`/api/research/${researchId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function deleteResearchReport(researchId: string): Promise<void> {
+  return apiRequest<void>(`/api/research/${researchId}`, { method: "DELETE" });
 }

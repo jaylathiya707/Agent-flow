@@ -182,6 +182,7 @@ export interface PlanningSession {
   id: string;
   owner_id: string;
   approved_project_id: string | null;
+  research_report_id: string | null;
   goal: string;
   constraints: string | null;
   preferred_tech_stack: string | null;
@@ -212,6 +213,7 @@ export interface PlanningSessionSummary {
   id: string;
   owner_id: string;
   approved_project_id: string | null;
+  research_report_id: string | null;
   goal: string;
   max_tasks: number;
   plan_title: string;
@@ -239,6 +241,7 @@ export interface PlannerGeneratePayload {
   constraints?: string | null;
   preferred_tech_stack?: string | null;
   max_tasks?: number;
+  research_report_id?: string | null;
 }
 
 export interface PlanValidationReport {
@@ -279,4 +282,93 @@ export interface PlanApproveResponse {
 export interface PlanningHistoryClearResponse {
   deleted_count: number;
   detail: string;
+}
+
+export type RiskSeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+export type ResearchValidationStatus = "VALID" | "REPAIRED" | "INVALID";
+
+export interface TechnologyRecommendation {
+  category: string;
+  recommendation: string;
+  rationale: string;
+  tradeoffs: string[];
+  alternatives: string[];
+}
+
+export interface TechnicalRisk {
+  title: string;
+  severity: RiskSeverity;
+  impact: string;
+  mitigation: string;
+}
+
+export interface DevelopmentApproach {
+  methodology: string;
+  architecture_pattern: string;
+  recommended_phases: string[];
+  verification_strategy: string;
+}
+
+export interface ResearchReport {
+  id: string;
+  owner_id: string;
+  goal: string;
+  constraints: string | null;
+  preferred_tech_stack: string | null;
+  report_title: string;
+  executive_summary: string;
+  objective: string;
+  domain: string;
+  sub_domains: string[];
+  domain_context: string;
+  functional_requirements: string[];
+  technical_requirements: string[];
+  non_functional_requirements: string[];
+  technology_recommendations: TechnologyRecommendation[];
+  implementation_challenges: string[];
+  technical_risks: TechnicalRisk[];
+  development_approach: DevelopmentApproach;
+  assumptions: string[];
+  missing_information: string[];
+  planner_hints: string[];
+  knowledge_basis_note: string;
+  validation_status: ResearchValidationStatus;
+  validation_warnings: string[];
+  repaired_issues: string[];
+  generation_provider: string;
+  model_name: string | null;
+  is_fallback: boolean;
+  fallback_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchReportSummary {
+  id: string;
+  owner_id: string;
+  goal: string;
+  report_title: string;
+  executive_summary: string;
+  domain: string;
+  generation_provider: string;
+  model_name: string | null;
+  is_fallback: boolean;
+  validation_status: ResearchValidationStatus;
+  recommendation_count: number;
+  risk_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchHistoryResponse {
+  items: ResearchReportSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ResearchGeneratePayload {
+  goal: string;
+  constraints?: string | null;
+  preferred_tech_stack?: string | null;
 }

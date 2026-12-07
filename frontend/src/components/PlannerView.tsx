@@ -7,12 +7,14 @@ import type {
   PlannerTask,
   PlanningSession,
   PlanningSessionSummary,
+  ResearchReport,
   TaskPriority,
 } from "../types/api";
 
 interface PlannerViewProps {
   activePlan: PlanningSession | null;
   history: PlanningSessionSummary[];
+  linkedResearch: ResearchReport | null;
   historyLoading: boolean;
   generating: boolean;
   validating: boolean;
@@ -33,6 +35,7 @@ interface PlannerViewProps {
   onReject: (planId: string, reason?: string) => Promise<void>;
   onDeletePlan: (planId: string) => Promise<void>;
   onClearHistory: () => Promise<void>;
+  onClearLinkedResearch: () => void;
   onOpenApprovedProject: (projectId: string) => void;
 }
 
@@ -52,6 +55,7 @@ const PLAN_STATUS_BADGE: Record<PlanningSession["status"], string> = {
 export function PlannerView({
   activePlan,
   history,
+  linkedResearch,
   historyLoading,
   generating,
   validating,
@@ -67,6 +71,7 @@ export function PlannerView({
   onReject,
   onDeletePlan,
   onClearHistory,
+  onClearLinkedResearch,
   onOpenApprovedProject,
 }: PlannerViewProps) {
   // Goal input form
@@ -106,6 +111,15 @@ export function PlannerView({
     setValidationReport(null);
   }, [activePlan]);
 
+  useEffect(() => {
+    if (!linkedResearch) {
+      return;
+    }
+    setGoal(linkedResearch.goal);
+    setConstraints(linkedResearch.constraints ?? "");
+    setPreferredStack(linkedResearch.preferred_tech_stack ?? "");
+  }, [linkedResearch]);
+
   const handleGenerateSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = goal.trim();
@@ -124,6 +138,7 @@ export function PlannerView({
       constraints: constraints.trim() || null,
       preferred_tech_stack: preferredStack.trim() || null,
       max_tasks: parsedMaxTasks,
+      research_report_id: linkedResearch?.id ?? null,
     });
   };
 
@@ -289,6 +304,24 @@ export function PlannerView({
           {formError && (
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
               {formError}
+            </div>
+          )}
+
+          {linkedResearch && (
+            <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <div className="text-xs text-indigo-100">
+                <span className="font-semibold">Attached Research Context: </span>
+                <span>
+                  {linkedResearch.report_title} ({linkedResearch.domain})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onClearLinkedResearch}
+                className="text-xs font-medium text-indigo-300 hover:text-white cursor-pointer shrink-0"
+              >
+                Detach
+              </button>
             </div>
           )}
 
@@ -536,6 +569,11 @@ export function PlannerView({
                   <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
                     Domain: {activePlan.goal_analysis.domain}
                   </span>
+                  {activePlan.research_report_id && (
+                    <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-xs font-medium text-sky-300">
+                      Research-Grounded
+                    </span>
+                  )}
                   <span
                     className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
                       activePlan.is_fallback

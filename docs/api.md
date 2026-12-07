@@ -167,3 +167,26 @@ Atomically approve a `DRAFT` plan and materialize 1 `Project` + its `Task` recor
 
 ### `POST /api/planner/{plan_id}/reject`
 Mark a `DRAFT` plan as `REJECTED` (`200 OK`, `409 Conflict` if already approved).
+
+---
+
+## Research Agent Endpoints (Authenticated & Owner-Scoped)
+
+All research endpoints require `Authorization: Bearer <access_token>` and enforce `owner_id == current_user.id`.
+
+### `POST /api/research/generate`
+Analyze a project goal via `ResearchAgent` (OpenAI-compatible LLM or offline deterministic fallback) and persist a structured `ResearchReport` (`201 Created`).
+- **Body:** `goal`, optional `constraints`, optional `preferred_tech_stack`.
+- **Notes:** Never invents citations or claims external web search when running offline/from model weights.
+
+### `GET /api/research/history`
+Return paginated `ResearchReportSummary` items owned by the authenticated user (`limit` `1..50`, `offset` `>= 0`).
+
+### `GET /api/research/{research_id}`
+Return full `ResearchReportRead` details (`200 OK`, `403` if owned by another user, `404` if missing).
+
+### `DELETE /api/research/{research_id}`
+Delete one owned `ResearchReport` (`204 No Content`, `403` if owned by another user, `404` if missing). Linked `PlanningSession.research_report_id` values are set to `NULL` without deleting plans, projects, or tasks.
+
+### Research → Planner Integration
+`POST /api/planner/generate` accepts optional `research_report_id` (loaded with owner verification) and/or structured `research_context`. The Planner remains `DRAFT` until explicitly approved by the user.

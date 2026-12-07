@@ -24,6 +24,7 @@ from app.db.base import Base
 from app.models.enums import (
     PlanStatus,
     PlanValidationStatus,
+    ResearchValidationStatus,
     TaskPriority,
     TaskStatus,
 )
@@ -35,6 +36,7 @@ from app.models.planner import (
 )
 from app.models.project import Project
 from app.models.refresh_session import RefreshSession
+from app.models.research import ResearchReport
 from app.models.task import Task
 from app.models.user import User
 
@@ -62,6 +64,8 @@ __all__ = [
     "PlanningTaskDependency",
     "Project",
     "RefreshSession",
+    "ResearchReport",
+    "ResearchValidationStatus",
     "Task",
     "TaskPriority",
     "TaskStatus",

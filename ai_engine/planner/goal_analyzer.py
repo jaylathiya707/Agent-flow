@@ -2,7 +2,7 @@
 
 import re
 
-from ai_engine.planner.schemas import GoalAnalysis
+from ai_engine.planner.schemas import GoalAnalysis, ResearchContextInput
 
 _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "E-Commerce": ("e-commerce", "ecommerce", "cart", "checkout", "payment", "store", "product"),
@@ -49,14 +49,23 @@ class GoalAnalyzer:
         *,
         constraints: str | None = None,
         preferred_tech_stack: str | None = None,
+        research_context: ResearchContextInput | None = None,
     ) -> GoalAnalysis:
         """Analyze a natural-language objective into a structured GoalAnalysis."""
         cleaned_goal = re.sub(r"\s+", " ", goal.strip())
         goal_lower = cleaned_goal.lower()
         domain = _detect_domain(goal_lower)
+        if research_context and research_context.domain and research_context.domain.strip():
+            domain = research_context.domain.strip()[:120]
 
         clauses = _extract_clauses(cleaned_goal)
         functional_reqs = list(dict.fromkeys(clauses)) or [cleaned_goal]
+        if research_context and research_context.functional_requirements:
+            functional_reqs = list(
+                dict.fromkeys(
+                    [*functional_reqs, *research_context.functional_requirements]
+                )
+            )
 
         tech_reqs: list[str] = []
         if preferred_tech_stack and preferred_tech_stack.strip():
@@ -94,6 +103,23 @@ class GoalAnalyzer:
             assumptions.append(
                 "High-impact operations (payments, schema changes, admin controls) require human review."
             )
+
+        if research_context:
+            if research_context.technical_requirements:
+                tech_reqs.extend(research_context.technical_requirements)
+            if research_context.recommended_technologies:
+                tech_reqs.append(
+                    "Research-recommended technologies: "
+                    + "; ".join(research_context.recommended_technologies[:5])
+                )
+            if research_context.missing_information:
+                missing_info = list(
+                    dict.fromkeys([*missing_info, *research_context.missing_information])
+                )
+            if research_context.assumptions:
+                assumptions = list(
+                    dict.fromkeys([*assumptions, *research_context.assumptions])
+                )
 
         return GoalAnalysis(
             main_objective=cleaned_goal,
