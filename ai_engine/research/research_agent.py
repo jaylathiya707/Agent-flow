@@ -64,6 +64,7 @@ class ResearchAgent:
         preferred_tech_stack: str | None,
         fallback_reason: str | None,
         rag_context: str | None = None,
+        live_search_context: str | None = None,
     ) -> ResearchGenerationResult:
         cleaned_goal = " ".join(goal.strip().split())
         domain_analysis = self._domain_analyzer.analyze(cleaned_goal)
@@ -94,6 +95,15 @@ class ResearchAgent:
             )
             assumptions.append(
                 "Research brief incorporated retrieved workspace knowledge/memory context."
+            )
+        if live_search_context and live_search_context.strip():
+            search_lines = [ln.strip() for ln in live_search_context.splitlines() if ln.strip()][:5]
+            planner_hints.append(
+                "Live web search sources (distinct from offline analysis): "
+                + " | ".join(search_lines)[:420]
+            )
+            assumptions.append(
+                "Research brief appended verified live web search results via configured search provider."
             )
 
         title_base = cleaned_goal.rstrip(".")
@@ -154,6 +164,7 @@ class ResearchAgent:
         preferred_tech_stack: str | None = None,
         timeout_seconds: float = 20.0,
         rag_context: str | None = None,
+        live_search_context: str | None = None,
     ) -> ResearchGenerationResult:
         """Analyze a project goal and produce a validated ResearchGenerationResult."""
         cleaned_goal = " ".join(goal.strip().split())
@@ -172,6 +183,11 @@ class ResearchAgent:
                     "\nGrounded Workspace Knowledge & Memories "
                     "(cite ONLY these documents/memories if referenced; never invent external URLs):\n"
                     f"{rag_context.strip()}\n"
+                )
+            if live_search_context and live_search_context.strip():
+                user_prompt += (
+                    "\nLive Web Search Results (LIVE_SEARCH, preserve source URLs accurately):\n"
+                    f"{live_search_context.strip()}\n"
                 )
             try:
                 raw_llm_report = self._llm_provider.generate_structured_json(
@@ -215,6 +231,7 @@ class ResearchAgent:
             preferred_tech_stack=preferred_tech_stack,
             fallback_reason=fallback_reason,
             rag_context=rag_context,
+            live_search_context=live_search_context,
         )
 
     @staticmethod

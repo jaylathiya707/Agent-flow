@@ -1,15 +1,23 @@
 """Pydantic request and response schemas for Phase 7 LangGraph Orchestration APIs."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, Field
 
-from ai_engine.execution.schemas import ToolPermissionLiteral
 from app.models.enums import WorkflowStatus
 from app.schemas.execution import ExecutionTaskOverride
 from app.schemas.planner import PlanApproveTaskOverride
+
+WorkflowToolPermissionLiteral = Literal["COMPUTE", "TRANSFORM", "READ", "WRITE", "DESTRUCTIVE"]
+
+
+class WorkflowToolRequest(BaseModel):
+    """External or safe tool call requested during a LangGraph workflow."""
+
+    tool_id: str = Field(..., min_length=1, max_length=100)
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorkflowStartRequest(BaseModel):
@@ -22,8 +30,10 @@ class WorkflowStartRequest(BaseModel):
     max_retries: int = Field(default=2, ge=0, le=5)
     project_id: uuid.UUID | None = None
     use_rag: bool = True
+    use_web_search: bool = False
     save_workflow_memory: bool = True
-    granted_permissions: list[ToolPermissionLiteral] = Field(
+    tool_requests: list[WorkflowToolRequest] = Field(default_factory=list)
+    granted_permissions: list[WorkflowToolPermissionLiteral] = Field(
         default_factory=lambda: ["COMPUTE", "TRANSFORM", "READ"]
     )
     task_overrides: list[ExecutionTaskOverride] = Field(default_factory=list)

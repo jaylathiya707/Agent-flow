@@ -3,6 +3,7 @@ import { AuthView } from "./components/AuthView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
 import { ExecutionView } from "./components/ExecutionView";
+import { ExternalToolsView } from "./components/ExternalToolsView";
 import { KnowledgeBaseView } from "./components/KnowledgeBaseView";
 import { OrchestrationView } from "./components/OrchestrationView";
 import { PlannerView } from "./components/PlannerView";
@@ -12,9 +13,11 @@ import { ResearchView } from "./components/ResearchView";
 import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
 import {
+  approveExternalToolExecution,
   approvePlan,
   approveWorkflow,
   cancelExecution,
+  cancelExternalToolExecution,
   cancelWorkflow,
   clearAccessToken,
   clearExecutionHistory,
@@ -31,12 +34,16 @@ import {
   deleteResearchReport,
   deleteTask,
   deleteWorkflow,
+  deleteExternalToolExecution,
+  executeExternalTool,
   fetchCurrentUser,
   fetchDashboardStats,
   fetchDbHealthStatus,
   fetchExecutionEvents,
   fetchExecutionSession,
   fetchExecutions,
+  fetchExternalToolHistory,
+  fetchExternalTools,
   fetchHealthStatus,
   fetchKnowledgeDocumentDetail,
   fetchKnowledgeDocuments,
@@ -54,6 +61,7 @@ import {
   generateResearch,
   logoutUser,
   refreshSession,
+  rejectExternalToolExecution,
   rejectPlan,
   rejectWorkflow,
   resumeWorkflow,
@@ -62,6 +70,7 @@ import {
   setSessionExpiredHandler,
   startExecution,
   startWorkflow,
+  toggleExternalToolStatus,
   updateMemoryEntry,
   updateProject,
   updateTask,
@@ -77,6 +86,9 @@ import type {
   ExecutionSession,
   ExecutionSessionSummary,
   ExecutionStartPayload,
+  ExternalToolDefinition,
+  ExternalToolExecutePayload,
+  ExternalToolExecution,
   HealthResponse,
   KnowledgeDocumentDetail,
   KnowledgeDocumentSummary,
@@ -114,7 +126,8 @@ type ActiveTab =
   | "planner"
   | "executions"
   | "workflows"
-  | "knowledge";
+  | "knowledge"
+  | "tools";
 
 interface NotificationState {
   type: "success" | "error";
@@ -243,6 +256,17 @@ export function App() {
   const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
   const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
 
+  // Phase 9 External Tool Integration state
+  const [externalTools, setExternalTools] = useState<ExternalToolDefinition[]>([]);
+  const [externalToolsLoading, setExternalToolsLoading] = useState(false);
+  const [externalToolHistory, setExternalToolHistory] = useState<ExternalToolExecution[]>([]);
+  const [externalToolHistoryLoading, setExternalToolHistoryLoading] = useState(false);
+  const [externalToolExecuting, setExternalToolExecuting] = useState(false);
+  const [togglingToolId, setTogglingToolId] = useState<string | null>(null);
+  const [decidingToolExecId, setDecidingToolExecId] = useState<string | null>(null);
+  const [deletingToolExecId, setDeletingToolExecId] = useState<string | null>(null);
+  const [externalToolsError, setExternalToolsError] = useState<string | null>(null);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -286,6 +310,11 @@ export function App() {
     setDeletingDocId(null);
     setDeletingMemoryId(null);
     setKnowledgeError(null);
+    setExternalTools([]);
+    setExternalToolHistory([]);
+    setTogglingToolId(null);
+    setDecidingToolExecId(null);
+    setExternalToolsError(null);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -551,6 +580,29 @@ export function App() {
     }
   }, []);
 
+  const loadExternalToolsWorkspace = useCallback(async (signal?: AbortSignal) => {
+    setExternalToolsLoading(true);
+    setExternalToolHistoryLoading(true);
+    try {
+      const [toolsRes, histRes] = await Promise.all([
+        fetchExternalTools({}, signal),
+        fetchExternalToolHistory({ limit: 50 }, signal),
+      ]);
+      setExternalTools(toolsRes.items);
+      setExternalToolHistory(histRes.items);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setExternalToolsError(
+        err instanceof Error ? err.message : "Failed to load external tools workspace"
+      );
+    } finally {
+      setExternalToolsLoading(false);
+      setExternalToolHistoryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -561,6 +613,7 @@ export function App() {
     void loadExecutions(controller.signal);
     void loadWorkflows(controller.signal);
     void loadKnowledgeWorkspace(controller.signal);
+    void loadExternalToolsWorkspace(controller.signal);
     return () => controller.abort();
   }, [
     currentUser,
@@ -569,6 +622,7 @@ export function App() {
     loadExecutions,
     loadWorkflows,
     loadKnowledgeWorkspace,
+    loadExternalToolsWorkspace,
   ]);
 
   const refreshWorkspace = useCallback(async () => {
@@ -581,6 +635,7 @@ export function App() {
       loadExecutions(),
       loadWorkflows(),
       loadKnowledgeWorkspace(),
+      loadExternalToolsWorkspace(),
     ]);
   }, [
     loadStats,
@@ -592,6 +647,7 @@ export function App() {
     loadExecutions,
     loadWorkflows,
     loadKnowledgeWorkspace,
+    loadExternalToolsWorkspace,
   ]);
 
   const handleGeneratePlan = async (payload: PlannerGeneratePayload) => {
@@ -1368,6 +1424,125 @@ export function App() {
     }
   };
 
+  const handleToggleExternalTool = async (toolId: string, enabled: boolean) => {
+    setTogglingToolId(toolId);
+    setExternalToolsError(null);
+    try {
+      const updated = await toggleExternalToolStatus(toolId, enabled);
+      setExternalTools((prev) =>
+        prev.map((item) => (item.tool_id === updated.tool_id ? updated : item))
+      );
+      notify(
+        "success",
+        `${updated.name} ${updated.enabled ? "enabled" : "disabled"} for your workspace.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update tool status.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+    } finally {
+      setTogglingToolId(null);
+    }
+  };
+
+  const handleExecuteExternalTool = async (
+    payload: ExternalToolExecutePayload
+  ): Promise<ExternalToolExecution | null> => {
+    setExternalToolExecuting(true);
+    setExternalToolsError(null);
+    try {
+      const record = await executeExternalTool(payload);
+      setExternalToolHistory((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
+      notify(
+        record.status === "FAILED" ? "error" : "success",
+        record.status === "AWAITING_APPROVAL"
+          ? `Tool "${record.tool_name}" requires human approval before execution.`
+          : record.status === "SUCCEEDED"
+            ? `Tool "${record.tool_name}" completed in ${record.duration_ms.toFixed(1)} ms.`
+            : record.error_message || `Tool "${record.tool_name}" finished with ${record.status}.`
+      );
+      return record;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Tool execution failed.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+      return null;
+    } finally {
+      setExternalToolExecuting(false);
+    }
+  };
+
+  const handleApproveExternalTool = async (executionId: string, reason?: string) => {
+    setDecidingToolExecId(executionId);
+    setExternalToolsError(null);
+    try {
+      const updated = await approveExternalToolExecution(executionId, reason);
+      setExternalToolHistory((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      notify(
+        updated.status === "SUCCEEDED" ? "success" : "error",
+        updated.status === "SUCCEEDED"
+          ? `Approved & executed "${updated.tool_name}".`
+          : updated.error_message || `Approved execution ended in ${updated.status}.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to approve tool execution.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+    } finally {
+      setDecidingToolExecId(null);
+    }
+  };
+
+  const handleRejectExternalTool = async (executionId: string, reason?: string) => {
+    setDecidingToolExecId(executionId);
+    setExternalToolsError(null);
+    try {
+      const updated = await rejectExternalToolExecution(executionId, reason);
+      setExternalToolHistory((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      notify("success", `Rejected restricted tool request "${updated.tool_name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to reject tool execution.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+    } finally {
+      setDecidingToolExecId(null);
+    }
+  };
+
+  const handleCancelExternalTool = async (executionId: string) => {
+    setDecidingToolExecId(executionId);
+    setExternalToolsError(null);
+    try {
+      const updated = await cancelExternalToolExecution(executionId);
+      setExternalToolHistory((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      notify("success", `Cancelled tool execution "${updated.tool_name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to cancel tool execution.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+    } finally {
+      setDecidingToolExecId(null);
+    }
+  };
+
+  const handleDeleteExternalTool = async (executionId: string) => {
+    setDeletingToolExecId(executionId);
+    setExternalToolsError(null);
+    try {
+      await deleteExternalToolExecution(executionId);
+      setExternalToolHistory((prev) => prev.filter((r) => r.id !== executionId));
+      notify("success", "Tool execution record permanently deleted.");
+      void loadExternalToolsWorkspace();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete tool execution.";
+      setExternalToolsError(msg);
+      notify("error", msg);
+      throw err;
+    } finally {
+      setDeletingToolExecId(null);
+    }
+  };
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center px-4">
@@ -1428,6 +1603,7 @@ export function App() {
                   { id: "executions", label: "Executions" },
                   { id: "workflows", label: "Workflows" },
                   { id: "knowledge", label: "Knowledge & Memory" },
+                  { id: "tools", label: "External Tools" },
                 ] as const
               ).map((item) => (
                 <button
@@ -1752,11 +1928,33 @@ export function App() {
             onDeleteMemory={handleDeleteMemoryEntry}
           />
         )}
+
+        {activeTab === "tools" && (
+          <ExternalToolsView
+            tools={externalTools}
+            toolsLoading={externalToolsLoading}
+            history={externalToolHistory}
+            historyLoading={externalToolHistoryLoading}
+            projects={projects}
+            executing={externalToolExecuting}
+            togglingToolId={togglingToolId}
+            decidingExecutionId={decidingToolExecId}
+            deletingExecutionId={deletingToolExecId}
+            error={externalToolsError}
+            onRefresh={() => void loadExternalToolsWorkspace()}
+            onToggleTool={handleToggleExternalTool}
+            onExecuteTool={handleExecuteExternalTool}
+            onApproveExecution={handleApproveExternalTool}
+            onRejectExecution={handleRejectExternalTool}
+            onCancelExecution={handleCancelExternalTool}
+            onDeleteExecution={handleDeleteExternalTool}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 8 RAG & Long-Term Memory Multi-Agent Orchestration Workspace
+        AgentFlow • Phase 9 External Tool Integration & Multi-Agent Orchestration Workspace
       </footer>
 
       {/* Modals */}

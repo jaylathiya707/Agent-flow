@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ai_engine.execution.execution_engine import ExecutionEngine
 from ai_engine.execution.execution_validator import (
@@ -26,13 +27,18 @@ class ExecutionAgent:
         max_file_bytes: int = 65536,
         tool_registry: SafeToolRegistry | None = None,
         validator: ExecutionValidator | None = None,
+        external_tool_executor: Any | None = None,
     ) -> None:
         self._tool_registry = tool_registry or SafeToolRegistry(
             workspace_root=workspace_root,
             max_file_bytes=max_file_bytes,
         )
         self._validator = validator or ExecutionValidator()
-        self._engine = ExecutionEngine(self._tool_registry)
+        self._external_tool_executor = external_tool_executor
+        self._engine = ExecutionEngine(
+            self._tool_registry,
+            external_tool_executor=external_tool_executor,
+        )
 
     @property
     def tool_registry(self) -> SafeToolRegistry:
@@ -57,6 +63,7 @@ class ExecutionAgent:
             granted_permissions=granted_permissions,
             human_approved=human_approved,
             plan_status=plan_status,
+            external_tool_executor=self._external_tool_executor,
         )
 
     def execute(

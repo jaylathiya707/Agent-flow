@@ -53,6 +53,10 @@ def isolated_rag_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("JWT_SECRET_KEY", "phase8-test-secret-key-at-least-32-chars")
+    monkeypatch.setenv(
+        "AGENTFLOW_WORKFLOW_ENCRYPTION_KEY",
+        "phase8-test-workflow-encryption-key-32ch",
+    )
     monkeypatch.setenv("AGENTFLOW_LLM_PROVIDER", "fallback")
     monkeypatch.setenv("AGENTFLOW_EMBEDDING_PROVIDER", "none")
     monkeypatch.delenv("AGENTFLOW_LLM_API_KEY", raising=False)

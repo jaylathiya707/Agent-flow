@@ -168,6 +168,26 @@ def retry_execution(
     )
 
 
+@router.post(
+    "/{execution_id}/approve",
+    response_model=ExecutionSessionRead,
+    summary="Approve and resume an execution session awaiting human approval",
+)
+def approve_execution(
+    execution_id: uuid.UUID,
+    payload: ExecutionRetryRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ExecutionSessionRead:
+    """Explicit authenticated owner approval for AWAITING_APPROVAL execution sessions."""
+    return execution_service.approve_execution(
+        db,
+        execution_id,
+        owner_id=current_user.id,
+        payload=payload,
+    )
+
+
 @router.delete(
     "/{execution_id}",
     status_code=status.HTTP_204_NO_CONTENT,

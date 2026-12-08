@@ -56,6 +56,10 @@ def isolated_execution_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
 
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("JWT_SECRET_KEY", "phase6b-test-secret-key-at-least-32-chars")
+    monkeypatch.setenv(
+        "AGENTFLOW_WORKFLOW_ENCRYPTION_KEY",
+        "phase6b-test-workflow-encryption-key-32ch",
+    )
     monkeypatch.setenv("AGENTFLOW_LLM_PROVIDER", "fallback")
     monkeypatch.setenv("AGENTFLOW_EXECUTION_WORKSPACE_ROOT", str(workspace_dir))
     monkeypatch.setenv("AGENTFLOW_EXECUTION_MAX_FILE_BYTES", "256")

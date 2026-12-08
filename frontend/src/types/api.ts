@@ -804,3 +804,97 @@ export interface MemorySearchResponse {
   retrieval_mode: RetrievalMode;
   notice: string | null;
 }
+
+export type ExternalToolPermissionLevel = "READ" | "WRITE" | "DESTRUCTIVE";
+export type ExternalToolCategory =
+  | "web_search"
+  | "http_api"
+  | "data_processing"
+  | "workspace_file";
+export type ExternalToolExecutionStatus =
+  | "PENDING"
+  | "AWAITING_APPROVAL"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "FAILED"
+  | "CANCELLED"
+  | "REJECTED";
+
+export interface ExternalToolRetryPolicy {
+  retryable: boolean;
+  max_attempts: number;
+  base_delay_seconds: number;
+  max_delay_seconds: number;
+  backoff_multiplier: number;
+}
+
+export interface ExternalToolDefinition {
+  tool_id: string;
+  name: string;
+  description: string;
+  category: ExternalToolCategory;
+  permission_level: ExternalToolPermissionLevel;
+  requires_approval: boolean;
+  is_idempotent: boolean;
+  timeout_seconds: number;
+  retry_policy: ExternalToolRetryPolicy;
+  enabled: boolean;
+  configured: boolean;
+  configuration_note: string | null;
+  source: "builtin" | "execution_registry";
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+}
+
+export interface ExternalToolListResponse {
+  items: ExternalToolDefinition[];
+  total: number;
+}
+
+export interface ExternalToolExecutePayload {
+  tool_id: string;
+  arguments: Record<string, unknown>;
+  granted_permissions?: ExternalToolPermissionLevel[];
+  project_id?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface ExternalToolExecution {
+  id: string;
+  owner_id: string;
+  project_id: string | null;
+  workflow_run_id: string | null;
+  tool_id: string;
+  tool_name: string;
+  category: string;
+  permission_level: ExternalToolPermissionLevel | string;
+  requires_approval: boolean;
+  status: ExternalToolExecutionStatus;
+  idempotency_key: string | null;
+  requested_by_agent: string;
+  granted_permissions: string[];
+  arguments: Record<string, unknown>;
+  output: Record<string, unknown>;
+  error_message: string | null;
+  error_code: string | null;
+  is_live_data: boolean;
+  attempts_made: number;
+  max_attempts: number;
+  duration_ms: number;
+  approved_by_user_id: string | null;
+  approval_decision: string | null;
+  approval_reason: string | null;
+  approved_at: string | null;
+  cancel_requested: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExternalToolExecutionListResponse {
+  items: ExternalToolExecution[];
+  total: number;
+  limit: number;
+  offset: number;
+}

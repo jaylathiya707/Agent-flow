@@ -7,8 +7,20 @@ from typing import Any, Callable, Protocol
 from langgraph.types import interrupt
 
 from ai_engine.orchestration.state import OrchestrationState
+from ai_engine.tools.schemas import redact_sensitive_text
 
-_ALLOWED_PERMISSIONS: frozenset[str] = frozenset({"COMPUTE", "TRANSFORM", "READ", "WRITE"})
+_ALLOWED_PERMISSIONS: frozenset[str] = frozenset(
+    {"COMPUTE", "TRANSFORM", "READ", "WRITE", "DESTRUCTIVE"}
+)
+
+
+def _safe_error_text(exc: Exception) -> str:
+    """Format an exception with redacted URL/token secrets and bounded length."""
+    cleaned = redact_sensitive_text(str(exc) or "").strip()
+    type_name = type(exc).__name__
+    if not cleaned:
+        return type_name
+    return f"{type_name}: {cleaned[:400]}"
 
 
 def _filter_supported_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -173,6 +185,178 @@ class OrchestrationNodes:
             ),
         }
 
+    def tool_preparation(self, state: OrchestrationState) -> dict[str, Any]:
+        """Identify external tool needs, validate schemas/permissions, and detect HITL gates."""
+        owner_id = str(state["user_id"])
+        workflow_id = str(state["workflow_id"])
+        permissions = list(state.get("granted_permissions") or ["COMPUTE", "TRANSFORM", "READ"])
+        requests = [dict(r) for r in (state.get("tool_requests") or [])]
+        if state.get("use_web_search") and not any(r.get("tool_id") == "web_search" for r in requests):
+            requests.insert(
+                0,
+                {
+                    "tool_id": "web_search",
+                    "arguments": {"query": str(state.get("original_goal") or "")[:400], "max_results": 5},
+                },
+            )
+
+        if not requests or not hasattr(self._services, "prepare_external_tools"):
+            return {
+                "current_stage": "TOOL_PREPARATION",
+                "workflow_status": "RUNNING",
+                "tool_validation_passed": True,
+                "tool_approval_required": False,
+                "tool_approval_granted": True,
+                "pending_tool_executions": [],
+                "stage_history": _stage_entry(
+                    "TOOL_PREPARATION", "SKIPPED", "No external tool execution requested."
+                ),
+            }
+
+        try:
+            prep = self._services.prepare_external_tools(
+                owner_id=owner_id,
+                workflow_id=workflow_id,
+                tool_requests=requests,
+                granted_permissions=permissions,
+            )
+        except Exception as exc:
+            err = f"External tool validation failed: {_safe_error_text(exc)}"
+            return {
+                "current_stage": "TOOL_PREPARATION",
+                "workflow_status": "FAILED",
+                "tool_validation_passed": False,
+                "errors": [err],
+                "stage_history": _stage_entry("TOOL_PREPARATION", "FAILED", err),
+                "messages": _msg_entry("TOOL_PREPARATION", "tools", err),
+            }
+
+        needs_approval = bool(prep.get("approval_required", False))
+        pending_items = list(prep.get("pending_items") or [])
+        return {
+            "current_stage": "TOOL_PREPARATION",
+            "workflow_status": "RUNNING",
+            "tool_validation_passed": True,
+            "tool_approval_required": needs_approval,
+            "tool_approval_granted": not needs_approval,
+            "pending_tool_executions": pending_items,
+            "stage_history": _stage_entry(
+                "TOOL_PREPARATION",
+                "COMPLETED",
+                (
+                    f"Prepared {len(pending_items)} tool call(s); human approval required for restricted action(s)."
+                    if needs_approval
+                    else f"Validated {len(pending_items)} READ tool call(s)."
+                ),
+            ),
+            "messages": _msg_entry(
+                "TOOL_PREPARATION",
+                "tools",
+                f"Prepared {len(pending_items)} external tool request(s).",
+            ),
+        }
+
+    def tool_human_approval(self, state: OrchestrationState) -> dict[str, Any]:
+        """Pause workflow at HITL gate before running WRITE/DESTRUCTIVE external tools."""
+        if state.get("cancel_requested"):
+            return {
+                "current_stage": "TOOL_APPROVAL",
+                "workflow_status": "CANCELLED",
+                "tool_approval_granted": False,
+                "stage_history": _stage_entry(
+                    "TOOL_APPROVAL", "CANCELLED", "Cancelled prior to restricted tool approval."
+                ),
+            }
+
+        resume_data = interrupt(
+            {
+                "stage": "TOOL_APPROVAL",
+                "type": "tool_approval",
+                "workflow_id": state.get("workflow_id"),
+                "pending_tools": state.get("pending_tool_executions", []),
+                "message": "Explicit human approval is required before executing restricted external tool(s).",
+            }
+        )
+        decision = "REJECTED"
+        reason = None
+        if isinstance(resume_data, dict):
+            decision = str(resume_data.get("decision") or "REJECTED").strip().upper()
+            reason = resume_data.get("reason")
+
+        if decision in ("APPROVED", "APPROVE"):
+            return {
+                "current_stage": "TOOL_APPROVAL",
+                "workflow_status": "RUNNING",
+                "tool_approval_required": False,
+                "tool_approval_granted": True,
+                "human_approval_required": False,
+                "stage_history": _stage_entry(
+                    "TOOL_APPROVAL",
+                    "APPROVED",
+                    "Human approved restricted external tool invocation(s).",
+                ),
+                "messages": _msg_entry(
+                    "TOOL_APPROVAL",
+                    "approval",
+                    "User approved restricted external tool execution.",
+                ),
+            }
+
+        reject_msg = reason or "Restricted external tool execution rejected by user."
+        return {
+            "current_stage": "TOOL_APPROVAL",
+            "workflow_status": "REJECTED",
+            "tool_approval_granted": False,
+            "approval_decision": "REJECTED",
+            "rejection_reason": reject_msg,
+            "stage_history": _stage_entry("TOOL_APPROVAL", "REJECTED", reject_msg),
+            "messages": _msg_entry("TOOL_APPROVAL", "approval", reject_msg),
+        }
+
+    def tool_execution(self, state: OrchestrationState) -> dict[str, Any]:
+        """Execute validated/authorized external tools and pass structured outputs to agents."""
+        owner_id = str(state["user_id"])
+        workflow_id = str(state["workflow_id"])
+        pending_items = list(state.get("pending_tool_executions") or [])
+        if not pending_items or not hasattr(self._services, "execute_prepared_tools"):
+            return {
+                "current_stage": "TOOL_EXECUTION",
+                "workflow_status": "RUNNING",
+                "tool_results": [],
+            }
+
+        try:
+            results = self._services.execute_prepared_tools(
+                owner_id=owner_id,
+                workflow_id=workflow_id,
+                pending_items=pending_items,
+                human_approved=bool(state.get("tool_approval_granted", False)),
+            )
+            return {
+                "current_stage": "TOOL_EXECUTION",
+                "workflow_status": "RUNNING",
+                "tool_results": results,
+                "stage_history": _stage_entry(
+                    "TOOL_EXECUTION",
+                    "COMPLETED",
+                    f"Executed {len(results)} external tool call(s) safely.",
+                ),
+                "messages": _msg_entry(
+                    "TOOL_EXECUTION",
+                    "tools",
+                    f"Completed {len(results)} external tool invocation(s); passing results downstream.",
+                ),
+            }
+        except Exception as exc:
+            err = f"External tool execution failed: {_safe_error_text(exc)}"
+            return {
+                "current_stage": "TOOL_EXECUTION",
+                "workflow_status": "FAILED",
+                "errors": [err],
+                "stage_history": _stage_entry("TOOL_EXECUTION", "FAILED", err),
+                "messages": _msg_entry("TOOL_EXECUTION", "tools", err),
+            }
+
     def research_agent(self, state: OrchestrationState) -> dict[str, Any]:
         """Run Research Agent with controlled single retry before reporting failure."""
         owner_id = str(state["user_id"])
@@ -194,6 +378,7 @@ class OrchestrationNodes:
                         "preferred_tech_stack": preferred_stack,
                         "project_id": project_id,
                         "use_rag": use_rag,
+                        "use_web_search": bool(state.get("use_web_search", False)),
                     },
                 )
                 report = self._services.run_research(**research_kwargs)
@@ -230,7 +415,7 @@ class OrchestrationNodes:
                     ),
                 }
             except Exception as exc:
-                last_err = str(exc) or type(exc).__name__
+                last_err = _safe_error_text(exc)
 
         err_msg = f"Research Agent failed: {last_err}"
         return {
@@ -265,6 +450,11 @@ class OrchestrationNodes:
                     "research_report_id": research_id,
                     "project_id": project_id,
                     "use_rag": use_rag,
+                    "tool_execution_ids": [
+                        r["execution_id"]
+                        for r in (state.get("tool_results") or [])
+                        if isinstance(r, dict) and r.get("execution_id")
+                    ],
                 },
             )
             plan = self._services.run_planner(**planner_kwargs)
@@ -296,7 +486,7 @@ class OrchestrationNodes:
                 ),
             }
         except Exception as exc:
-            err_msg = f"Planner Agent failed: {exc}"
+            err_msg = f"Planner Agent failed: {_safe_error_text(exc)}"
             return {
                 "current_stage": "PLANNING",
                 "workflow_status": "FAILED",
@@ -529,23 +719,33 @@ class OrchestrationNodes:
 
         try:
             if existing_exec_id and state.get("execution_status") == "FAILED":
-                exec_data = self._services.retry_execution(
-                    owner_id=owner_id,
-                    execution_session_id=str(existing_exec_id),
-                    human_approved=True,
-                    task_overrides=overrides,
+                exec_kwargs = _filter_supported_kwargs(
+                    self._services.retry_execution,
+                    {
+                        "owner_id": owner_id,
+                        "execution_session_id": str(existing_exec_id),
+                        "human_approved": True,
+                        "task_overrides": overrides,
+                        "workflow_id": str(state.get("workflow_id") or ""),
+                    },
                 )
+                exec_data = self._services.retry_execution(**exec_kwargs)
             else:
-                exec_data = self._services.run_execution(
-                    owner_id=owner_id,
-                    planning_session_id=planning_id,
-                    granted_permissions=permissions,
-                    max_retries=max_retries,
-                    task_overrides=overrides,
-                    human_approved=True,
+                exec_kwargs = _filter_supported_kwargs(
+                    self._services.run_execution,
+                    {
+                        "owner_id": owner_id,
+                        "planning_session_id": planning_id,
+                        "granted_permissions": permissions,
+                        "max_retries": max_retries,
+                        "task_overrides": overrides,
+                        "human_approved": True,
+                        "workflow_id": str(state.get("workflow_id") or ""),
+                    },
                 )
+                exec_data = self._services.run_execution(**exec_kwargs)
         except Exception as exc:
-            err = f"Execution Agent error: {exc}"
+            err = f"Execution Agent error: {_safe_error_text(exc)}"
             return {
                 "current_stage": "EXECUTION",
                 "workflow_status": "FAILED",
@@ -704,6 +904,7 @@ class OrchestrationNodes:
             "planning_session_id": state.get("planning_session_id"),
             "approved_project_id": state.get("approved_project_id"),
             "execution_session_id": state.get("execution_session_id"),
+            "tool_results": list(state.get("tool_results") or []),
             "verification": state.get("verification_summary"),
             "execution_summary": state.get("execution_summary"),
             "rejection_reason": state.get("rejection_reason"),

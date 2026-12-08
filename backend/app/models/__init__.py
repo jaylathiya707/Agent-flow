@@ -24,6 +24,7 @@ from app.db.base import Base
 from app.models.enums import (
     DocumentStatus,
     ExecutionStatus,
+    ExternalToolExecutionStatus,
     MemoryScope,
     PlanStatus,
     PlanValidationStatus,
@@ -39,6 +40,7 @@ from app.models.execution import (
     ToolExecutionRecord,
 )
 from app.models.memory import AgentMemory, DocumentChunk, KnowledgeDocument
+from app.models.tools import ExternalToolConfig, ExternalToolExecution
 from app.models.workflow import WorkflowCheckpoint, WorkflowRun
 from app.models.planner import (
     PlanningMilestone,
@@ -74,6 +76,9 @@ __all__ = [
     "ExecutionSession",
     "ExecutionStatus",
     "ExecutionTaskAttempt",
+    "ExternalToolConfig",
+    "ExternalToolExecution",
+    "ExternalToolExecutionStatus",
     "KnowledgeDocument",
     "MemoryScope",
     "PLANNED_MODELS",

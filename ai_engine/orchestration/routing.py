@@ -4,10 +4,43 @@ from ai_engine.orchestration.state import OrchestrationState
 
 
 def route_after_input_validation(state: OrchestrationState) -> str:
-    """Route invalid inputs directly to final_response; valid inputs proceed to research."""
+    """Route invalid inputs to final_response, tool requests to tool_preparation, else research."""
     if state.get("cancel_requested"):
         return "final_response"
     if not state.get("input_valid", False):
+        return "final_response"
+    if state.get("tool_requests") or state.get("use_web_search"):
+        return "tool_preparation"
+    return "research_agent"
+
+
+def route_after_tool_preparation(state: OrchestrationState) -> str:
+    """Pause for human approval if restricted tools exist, else run or terminate."""
+    if state.get("cancel_requested"):
+        return "final_response"
+    if not state.get("tool_validation_passed", False):
+        return "final_response"
+    if state.get("tool_approval_required", False) and not state.get("tool_approval_granted", False):
+        return "tool_human_approval"
+    return "tool_execution"
+
+
+def route_after_tool_human_approval(state: OrchestrationState) -> str:
+    """Execute restricted tools ONLY after explicit human approval; never allow agent self-approval."""
+    if state.get("cancel_requested"):
+        return "final_response"
+    if state.get("approval_decision") == "REJECTED" or state.get("workflow_status") == "REJECTED":
+        return "final_response"
+    if state.get("tool_approval_granted", False):
+        return "tool_execution"
+    return "final_response"
+
+
+def route_after_tool_execution(state: OrchestrationState) -> str:
+    """Proceed to Research Agent once requested external tools finish cleanly, else fail."""
+    if state.get("cancel_requested"):
+        return "final_response"
+    if state.get("workflow_status") == "FAILED":
         return "final_response"
     return "research_agent"
 

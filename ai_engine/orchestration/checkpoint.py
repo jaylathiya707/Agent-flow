@@ -2,6 +2,7 @@
 
 import base64
 from collections.abc import Callable, Iterator, Sequence
+import json
 import threading
 from typing import Any
 import uuid
@@ -18,18 +19,32 @@ from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from ai_engine.orchestration.secret_crypto import (
+    WorkflowSecretIntegrityError,
+    decrypt_secret_bytes,
+    derive_aes256_key,
+    encrypt_secret_bytes,
+)
+
+_ENCRYPTED_TYPE_MARKER = "enc_v1"
+
 
 class SQLAlchemyCheckpointSaver(BaseCheckpointSaver):
-    """Persists LangGraph checkpoints safely across threads via short-lived SQLAlchemy sessions."""
+    """Persists AES-256-GCM encrypted LangGraph checkpoints via SQLAlchemy session_factory."""
 
     def __init__(
         self,
         session_factory: Callable[[], Session],
         checkpoint_model: type[Any],
+        *,
+        encryption_key: str | None = None,
     ) -> None:
         super().__init__()
+        # Fail closed if workflow encryption key is missing or invalid
+        derive_aes256_key(encryption_key)
         self._session_factory = session_factory
         self._model = checkpoint_model
+        self._encryption_key = encryption_key
         self._lock = threading.RLock()
 
     @staticmethod
@@ -41,12 +56,57 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver):
     def _decode_typed(type_str: str, payload_b64: str) -> tuple[str, bytes]:
         return type_str, base64.b64decode(payload_b64.encode("ascii"))
 
+    def _encrypt_typed(self, value: tuple[str, bytes], *, aad: str) -> tuple[str, str]:
+        type_str, payload = value
+        frame = json.dumps(
+            {"t": type_str, "p": base64.b64encode(payload).decode("ascii")},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        envelope = encrypt_secret_bytes(
+            frame,
+            encryption_key=self._encryption_key,
+            aad=aad,
+        )
+        return _ENCRYPTED_TYPE_MARKER, envelope
+
+    def _decrypt_typed(
+        self,
+        marker: str,
+        envelope: str,
+        *,
+        aad: str,
+    ) -> tuple[str, bytes]:
+        if marker != _ENCRYPTED_TYPE_MARKER:
+            raise WorkflowSecretIntegrityError(
+                "Unencrypted or unsupported LangGraph checkpoint format rejected."
+            )
+        plaintext = decrypt_secret_bytes(
+            envelope,
+            encryption_key=self._encryption_key,
+            aad=aad,
+        )
+        try:
+            frame = json.loads(plaintext.decode("utf-8"))
+            type_str = str(frame["t"])
+            payload = base64.b64decode(str(frame["p"]).encode("ascii"))
+            return type_str, payload
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkflowSecretIntegrityError(
+                "Corrupted encrypted LangGraph checkpoint frame."
+            ) from exc
+
+    @staticmethod
+    def _aad(thread_id: str, checkpoint_ns: str, checkpoint_id: str, purpose: str) -> str:
+        return f"cp:{thread_id}:{checkpoint_ns}:{checkpoint_id}:{purpose}"
+
     def _row_to_tuple(self, row: Any) -> CheckpointTuple:
+        cp_aad = self._aad(row.thread_id, row.checkpoint_ns, row.checkpoint_id, "checkpoint")
+        meta_aad = self._aad(row.thread_id, row.checkpoint_ns, row.checkpoint_id, "metadata")
         checkpoint = self.serde.loads_typed(
-            self._decode_typed(row.checkpoint_type, row.checkpoint_b64)
+            self._decrypt_typed(row.checkpoint_type, row.checkpoint_b64, aad=cp_aad)
         )
         metadata = self.serde.loads_typed(
-            self._decode_typed(row.metadata_type, row.metadata_b64)
+            self._decrypt_typed(row.metadata_type, row.metadata_b64, aad=meta_aad)
         )
         config: RunnableConfig = {
             "configurable": {
@@ -66,16 +126,23 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver):
             if row.parent_checkpoint_id
             else None
         )
-        pending_writes = [
-            (
-                item["task_id"],
-                item["channel"],
-                self.serde.loads_typed(
-                    self._decode_typed(item["value_type"], item["value_b64"])
-                ),
+        pending_writes = []
+        for item in (row.writes_json or []):
+            w_aad = self._aad(
+                row.thread_id,
+                row.checkpoint_ns,
+                row.checkpoint_id,
+                f"write:{item['task_id']}:{item['idx']}:{item['channel']}",
             )
-            for item in (row.writes_json or [])
-        ]
+            pending_writes.append(
+                (
+                    item["task_id"],
+                    item["channel"],
+                    self.serde.loads_typed(
+                        self._decrypt_typed(item["value_type"], item["value_b64"], aad=w_aad)
+                    ),
+                )
+            )
         return CheckpointTuple(
             config=config,
             checkpoint=checkpoint,
@@ -159,8 +226,14 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver):
         parent_id = configurable.get("checkpoint_id")
         checkpoint_id = str(checkpoint["id"])
 
-        cp_type, cp_b64 = self._encode_typed(self.serde.dumps_typed(checkpoint))
-        meta_type, meta_b64 = self._encode_typed(self.serde.dumps_typed(metadata))
+        cp_type, cp_b64 = self._encrypt_typed(
+            self.serde.dumps_typed(checkpoint),
+            aad=self._aad(thread_id, checkpoint_ns, checkpoint_id, "checkpoint"),
+        )
+        meta_type, meta_b64 = self._encrypt_typed(
+            self.serde.dumps_typed(metadata),
+            aad=self._aad(thread_id, checkpoint_ns, checkpoint_id, "metadata"),
+        )
 
         with self._lock, self._session_factory() as db:
             existing = db.scalars(
@@ -228,8 +301,18 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver):
                 return
 
             current_writes = list(row.writes_json or [])
-            for idx, (channel, val) in enumerate(writes):
-                v_type, v_b64 = self._encode_typed(self.serde.dumps_typed(val))
+            base_idx = len(current_writes)
+            for offset, (channel, val) in enumerate(writes):
+                idx = base_idx + offset
+                v_type, v_b64 = self._encrypt_typed(
+                    self.serde.dumps_typed(val),
+                    aad=self._aad(
+                        thread_id,
+                        checkpoint_ns,
+                        str(row.checkpoint_id),
+                        f"write:{task_id}:{idx}:{channel}",
+                    ),
+                )
                 current_writes.append(
                     {
                         "task_id": task_id,
@@ -253,11 +336,13 @@ def build_checkpointer(
     *,
     session_factory: Callable[[], Session] | None = None,
     checkpoint_model: type[Any] | None = None,
+    encryption_key: str | None = None,
 ) -> BaseCheckpointSaver:
-    """Return SQLAlchemyCheckpointSaver when a session_factory/model is passed, else InMemorySaver."""
+    """Return encrypted SQLAlchemyCheckpointSaver when a session_factory/model is passed, else InMemorySaver."""
     if session_factory is not None and checkpoint_model is not None:
         return SQLAlchemyCheckpointSaver(
             session_factory=session_factory,
             checkpoint_model=checkpoint_model,
+            encryption_key=encryption_key,
         )
     return InMemorySaver()

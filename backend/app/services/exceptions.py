@@ -8,6 +8,8 @@ from app.core.exceptions import (
     RateLimitExceededError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
+    WorkflowSecurityConfigurationError,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "RateLimitExceededError",
     "ResourceNotFoundError",
     "ServiceDatabaseError",
+    "WorkflowIntegrityError",
+    "WorkflowSecurityConfigurationError",
 ]

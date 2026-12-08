@@ -35,7 +35,12 @@ class MultiAgentOrchestrator:
         cleaned = dict(raw_state)
         if interrupts:
             cleaned["workflow_status"] = "AWAITING_APPROVAL"
-            cleaned["current_stage"] = "HUMAN_APPROVAL"
+            stage = "HUMAN_APPROVAL"
+            first = interrupts[0]
+            val = getattr(first, "value", None)
+            if isinstance(val, dict) and isinstance(val.get("stage"), str):
+                stage = str(val["stage"])
+            cleaned["current_stage"] = stage
             cleaned["human_approval_required"] = True
         cleaned.setdefault("workflow_id", workflow_id)
         return cleaned

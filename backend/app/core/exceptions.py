@@ -25,6 +25,14 @@ class AuthConfigurationError(RuntimeError):
     """Raised when required authentication configuration (e.g. JWT secret) is missing."""
 
 
+class WorkflowSecurityConfigurationError(RuntimeError):
+    """Raised when workflow encryption key configuration is missing or invalid."""
+
+
+class WorkflowIntegrityError(RuntimeError):
+    """Raised when encrypted workflow/checkpoint data fails integrity or approval binding checks."""
+
+
 class RateLimitExceededError(RuntimeError):
     """Raised when too many failed login attempts occur within the limit window."""
 

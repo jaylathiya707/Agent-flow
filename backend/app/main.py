@@ -15,6 +15,7 @@ from app.api.routes import (
     projects_router,
     research_router,
     tasks_router,
+    tools_router,
 )
 from app.core.config import get_settings
 from app.services.exceptions import (
@@ -25,6 +26,8 @@ from app.services.exceptions import (
     RateLimitExceededError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
+    WorkflowSecurityConfigurationError,
 )
 
 
@@ -111,6 +114,26 @@ def create_app() -> FastAPI:
             content={"detail": str(exc)},
         )
 
+    @application.exception_handler(WorkflowSecurityConfigurationError)
+    async def handle_workflow_security_config_error(
+        _request: Request,
+        exc: WorkflowSecurityConfigurationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+        )
+
+    @application.exception_handler(WorkflowIntegrityError)
+    async def handle_workflow_integrity_error(
+        _request: Request,
+        exc: WorkflowIntegrityError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
+
     @application.exception_handler(ServiceDatabaseError)
     async def handle_database_error(
         _request: Request,
@@ -131,6 +154,7 @@ def create_app() -> FastAPI:
     application.include_router(executions_router, prefix=settings.api_prefix)
     application.include_router(orchestration_router, prefix=settings.api_prefix)
     application.include_router(memory_router, prefix=settings.api_prefix)
+    application.include_router(tools_router, prefix=settings.api_prefix)
     return application
 
 

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from app.models.refresh_session import RefreshSession
     from app.models.research import ResearchReport
     from app.models.task import Task
+    from app.models.tools import ExternalToolConfig, ExternalToolExecution
     from app.models.user import User
     from app.models.workflow import WorkflowRun
 
@@ -83,6 +84,15 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     agent_memories: Mapped[list["AgentMemory"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    external_tool_configs: Mapped[list["ExternalToolConfig"]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    external_tool_executions: Mapped[list["ExternalToolExecution"]] = relationship(
+        foreign_keys="ExternalToolExecution.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )

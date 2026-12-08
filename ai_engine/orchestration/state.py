@@ -44,6 +44,8 @@ class OrchestrationState(TypedDict, total=False):
     project_id: str | None
     use_rag: bool
     save_workflow_memory: bool
+    use_web_search: bool
+    tool_requests: list[dict[str, Any]]
     granted_permissions: list[str]
     task_overrides: list[dict[str, Any]]
 
@@ -53,11 +55,16 @@ class OrchestrationState(TypedDict, total=False):
     execution_session_id: str | None
     approved_project_id: str | None
 
-    # Agent summaries for UI and downstream routing
+    # Agent summaries & Phase 9 external tool states
     research_summary: dict[str, Any] | None
     plan_summary: dict[str, Any] | None
     execution_summary: dict[str, Any] | None
     verification_summary: dict[str, Any] | None
+    pending_tool_executions: list[dict[str, Any]]
+    tool_results: list[dict[str, Any]]
+    tool_validation_passed: bool
+    tool_approval_required: bool
+    tool_approval_granted: bool
 
     # Control & status tracking
     current_stage: str

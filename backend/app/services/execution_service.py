@@ -24,6 +24,23 @@ from ai_engine.execution import (  # noqa: E402
     ToolPermissionError,
     ToolSecurityError,
 )
+from ai_engine.orchestration.secret_crypto import (  # noqa: E402
+    WorkflowEncryptionKeyError,
+    WorkflowSecretIntegrityError,
+    canonical_sha256,
+    decrypt_json_payload,
+    encrypt_json_payload,
+)
+from ai_engine.tools import (  # noqa: E402
+    ExternalToolConfigurationError,
+    ExternalToolDisabledError,
+    ExternalToolError,
+    ExternalToolPermissionError,
+    ExternalToolSecurityError,
+    ReliableToolExecutor,
+    redact_sensitive_data,
+    redact_sensitive_text,
+)
 from app.core.config import get_settings  # noqa: E402
 from app.models.enums import ExecutionStatus, PlanStatus  # noqa: E402
 from app.models.execution import (  # noqa: E402
@@ -53,9 +70,12 @@ from app.services.exceptions import (  # noqa: E402
     ForbiddenError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
+    WorkflowSecurityConfigurationError,
 )
 from app.services.project_service import _get_owned_project_or_raise  # noqa: E402
 from app.services.task_service import _get_owned_task_or_raise  # noqa: E402
+from app.services import tool_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -95,9 +115,11 @@ def _resolve_user_workspace(owner_id: uuid.UUID) -> Path:
 def build_execution_agent_for_user(owner_id: uuid.UUID) -> ExecutionAgent:
     """Build an ExecutionAgent strictly sandboxed to `owner_id`'s workspace."""
     settings = get_settings()
+    ext_registry = tool_service.build_external_tool_registry_for_user(owner_id)
     return ExecutionAgent(
         workspace_root=_resolve_user_workspace(owner_id),
         max_file_bytes=settings.execution_max_file_bytes,
+        external_tool_executor=ReliableToolExecutor(ext_registry),
     )
 
 
@@ -238,6 +260,35 @@ def _validate_tool_specs_pre_flight(
 
     for spec in specs:
         tool_name, tool_args = resolve_task_tool(spec)
+        if (
+            agent._external_tool_executor is not None
+            and tool_name not in registry._tools
+            and tool_name in agent._external_tool_executor._registry._tools
+        ):
+            ext_exec = agent._external_tool_executor
+            entry = ext_exec._registry.get_entry(tool_name)
+            defn = entry.definition
+            expanded_perms = {str(p).upper() for p in granted_permissions}
+            if "COMPUTE" in expanded_perms or "TRANSFORM" in expanded_perms:
+                expanded_perms.add("READ")
+            needs_hitl = defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}
+            try:
+                ext_exec.validate_and_authorize(
+                    tool_name,
+                    tool_args,
+                    granted_permissions=expanded_perms,
+                    human_approved=True if needs_hitl else human_approved,
+                )
+            except (ExternalToolPermissionError, ExternalToolSecurityError) as exc:
+                raise ForbiddenError(redact_sensitive_text(str(exc))) from exc
+            except (ExternalToolConfigurationError, ExternalToolDisabledError) as exc:
+                raise ConflictError(redact_sensitive_text(str(exc))) from exc
+            except ExternalToolError as exc:
+                raise HTTPException(
+                    status_code=422, detail=redact_sensitive_text(str(exc))
+                ) from exc
+            continue
+
         try:
             meta = registry.get_tool_metadata(tool_name)
             # Validate permission & argument schema + path security upfront;
@@ -249,9 +300,117 @@ def _validate_tool_specs_pre_flight(
                 human_approved=True if meta.requires_approval else human_approved,
             )
         except (ToolPermissionError, ToolSecurityError) as exc:
-            raise ForbiddenError(str(exc)) from exc
+            raise ForbiddenError(redact_sensitive_text(str(exc))) from exc
         except ToolExecutionError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=422, detail=redact_sensitive_text(str(exc))
+            ) from exc
+
+
+def _specs_require_restricted_tool_approval(
+    specs: list[ExecutionTaskSpec], *, agent: ExecutionAgent
+) -> bool:
+    """Return True if any task resolves to a WRITE, DESTRUCTIVE, or tool-approval-gated tool."""
+    from ai_engine.execution import resolve_task_tool
+
+    for spec in specs:
+        tool_name, _ = resolve_task_tool(spec)
+        if tool_name in agent._tool_registry._tools:
+            meta = agent._tool_registry.get_tool_metadata(tool_name)
+            if meta.requires_approval or meta.permission == "WRITE":
+                return True
+        elif (
+            agent._external_tool_executor is not None
+            and tool_name in agent._external_tool_executor._registry._tools
+        ):
+            defn = agent._external_tool_executor._registry.get_entry(tool_name).definition
+            if defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}:
+                return True
+    return False
+
+
+def _require_execution_encryption_key() -> str:
+    """Validate and return configured AES-256-GCM key for execution specs (fail-closed)."""
+    try:
+        return get_settings().require_workflow_encryption_key()
+    except ValueError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _encrypt_execution_task_specs(
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    specs: list[ExecutionTaskSpec],
+) -> str:
+    """Encrypt full ExecutionTaskSpec payloads at rest with AAD bound to execution and owner."""
+    enc_key = _require_execution_encryption_key()
+    raw_list = [s.model_dump(mode="json") for s in specs]
+    try:
+        return encrypt_json_payload(
+            raw_list,
+            encryption_key=enc_key,
+            aad=f"exec:{execution_id}:{owner_id}:task_specs",
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _decrypt_execution_task_specs(execution: ExecutionSession) -> list[ExecutionTaskSpec]:
+    """Authenticate and decrypt ExecutionSession task specs inside trusted owner-checked paths."""
+    if not execution.encrypted_task_specs:
+        raise WorkflowIntegrityError(
+            "Execution session is missing encrypted task specifications and cannot be safely resumed."
+        )
+    enc_key = _require_execution_encryption_key()
+    try:
+        raw_list = decrypt_json_payload(
+            execution.encrypted_task_specs,
+            encryption_key=enc_key,
+            aad=f"exec:{execution.id}:{execution.owner_id}:task_specs",
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowSecretIntegrityError as exc:
+        raise WorkflowIntegrityError(
+            "Encrypted execution task specifications failed integrity verification."
+        ) from exc
+
+    if not isinstance(raw_list, list):
+        raise WorkflowIntegrityError("Decrypted execution task specifications payload is malformed.")
+    try:
+        return [ExecutionTaskSpec.model_validate(item) for item in raw_list]
+    except Exception as exc:
+        raise WorkflowIntegrityError(
+            "Decrypted execution task specifications failed schema validation."
+        ) from exc
+
+
+def _compute_execution_spec_hash(
+    specs: list[ExecutionTaskSpec],
+    granted_permissions: list[str] | set[str],
+) -> str:
+    """Bind approval decisions to canonical task tools, full arguments & permissions."""
+    from ai_engine.execution import resolve_task_tool
+
+    normalized_tasks = []
+    for s in sorted(specs, key=lambda item: item.execution_order):
+        tool_name, resolved_args = resolve_task_tool(s)
+        normalized_tasks.append(
+            {
+                "task_id": str(s.task_id or ""),
+                "execution_order": int(s.execution_order),
+                "title": s.title,
+                "tool_name": tool_name,
+                "tool_arguments": dict(resolved_args),
+                "requires_human_approval": bool(s.requires_human_approval),
+            }
+        )
+    return canonical_sha256(
+        {
+            "tasks": normalized_tasks,
+            "granted_permissions": sorted({str(p).upper() for p in granted_permissions}),
+        }
+    )
 
 
 def _apply_task_overrides(
@@ -465,8 +624,11 @@ def _persist_engine_outcome(
     execution.status = ExecutionStatus(result.status)
     execution.total_tasks = result.total_tasks
     execution.completed_tasks = result.completed_tasks
-    execution.structured_output_json = result.structured_output
-    execution.error_message = result.error_message
+    safe_exec_output = redact_sensitive_data(result.structured_output)
+    execution.structured_output_json = safe_exec_output if isinstance(safe_exec_output, dict) else {}
+    execution.error_message = (
+        redact_sensitive_text(result.error_message) if result.error_message else None
+    )
     if execution.status in _TERMINAL_EXECUTION_STATUSES:
         execution.completed_at = now_end
     else:
@@ -474,6 +636,9 @@ def _persist_engine_outcome(
 
     attempt_id_by_task_str: dict[str, uuid.UUID] = {}
     for att in result.task_attempts:
+        redacted_input = redact_sensitive_data(att.tool_input)
+        redacted_output = redact_sensitive_data(att.tool_output)
+        redacted_struct = redact_sensitive_data(att.structured_output)
         att_row = ExecutionTaskAttempt(
             execution_id=execution.id,
             task_id=uuid.UUID(att.task_id) if att.task_id else None,
@@ -482,10 +647,10 @@ def _persist_engine_outcome(
             execution_order=att.execution_order,
             status=ExecutionStatus(att.status),
             tool_name=att.tool_name,
-            tool_input_json=att.tool_input,
-            tool_output_json=att.tool_output,
-            structured_output_json=att.structured_output,
-            error_message=att.error_message,
+            tool_input_json=redacted_input if isinstance(redacted_input, dict) else {},
+            tool_output_json=redacted_output if isinstance(redacted_output, dict) else {},
+            structured_output_json=redacted_struct if isinstance(redacted_struct, dict) else {},
+            error_message=redact_sensitive_text(att.error_message) if att.error_message else None,
             started_at=now_start,
             completed_at=now_end,
         )
@@ -495,6 +660,8 @@ def _persist_engine_outcome(
             attempt_id_by_task_str[att.task_id] = att_row.id
 
         if att.tool_record is not None:
+            rec_args = redact_sensitive_data(att.tool_record.arguments)
+            rec_out = redact_sensitive_data(att.tool_record.output)
             db.add(
                 ToolExecutionRecord(
                     execution_id=execution.id,
@@ -505,14 +672,19 @@ def _persist_engine_outcome(
                     requires_approval=att.tool_record.requires_approval,
                     human_approved=att.tool_record.human_approved,
                     success=att.tool_record.success,
-                    arguments_json=att.tool_record.arguments,
-                    output_json=att.tool_record.output,
-                    error_message=att.tool_record.error_message,
+                    arguments_json=rec_args if isinstance(rec_args, dict) else {},
+                    output_json=rec_out if isinstance(rec_out, dict) else {},
+                    error_message=(
+                        redact_sensitive_text(att.tool_record.error_message)
+                        if att.tool_record.error_message
+                        else None
+                    ),
                     duration_ms=att.tool_record.duration_ms,
                 )
             )
 
     for ev in result.events:
+        safe_details = redact_sensitive_data(ev.details)
         db.add(
             ExecutionEvent(
                 execution_id=execution.id,
@@ -520,8 +692,8 @@ def _persist_engine_outcome(
                 sequence_no=starting_event_seq + ev.sequence_no,
                 level=ev.level,
                 event_type=ev.event_type,
-                message=ev.message,
-                details_json=ev.details,
+                message=redact_sensitive_text(ev.message),
+                details_json=safe_details if isinstance(safe_details, dict) else {},
             )
         )
 
@@ -532,6 +704,7 @@ def start_execution(
     owner_id: uuid.UUID,
     payload: ExecutionStartRequest,
     agent: ExecutionAgent | None = None,
+    allow_workflow_approved: bool = False,
 ) -> ExecutionSessionRead:
     """Validate ownership/approval/safety and start (or queue) a new ExecutionSession."""
     project, planning_session_id, task_id, specs, plan_status = _resolve_target_and_tasks(
@@ -549,28 +722,50 @@ def start_execution(
 
     execution_agent = agent or build_execution_agent_for_user(owner_id)
     granted_perms = list(dict.fromkeys(payload.granted_permissions))
+    # Never let initial /executions/start bypass approval for WRITE/DESTRUCTIVE/HITL tools via body flag
+    requires_restricted_approval = _specs_require_restricted_tool_approval(specs, agent=execution_agent)
+    effective_human_approved = (
+        payload.human_approved
+        if (allow_workflow_approved or not requires_restricted_approval)
+        else False
+    )
+
     _validate_tool_specs_pre_flight(
         specs,
         agent=execution_agent,
         granted_permissions=set(granted_perms),
-        human_approved=payload.human_approved,
+        human_approved=effective_human_approved,
         plan_status=plan_status,
     )
 
+    sanitized_specs = [
+        {
+            **s.model_dump(),
+            "tool_arguments": redact_sensitive_data(s.tool_arguments),
+        }
+        for s in specs
+    ]
+    execution_id = uuid.uuid4()
+    encrypted_specs = _encrypt_execution_task_specs(execution_id, owner_id, specs)
+    spec_hash = _compute_execution_spec_hash(specs, granted_perms)
+
     execution = ExecutionSession(
+        id=execution_id,
         owner_id=owner_id,
         project_id=project.id,
         planning_session_id=planning_session_id,
         task_id=task_id,
         status=ExecutionStatus.QUEUED,
         granted_permissions_json=granted_perms,
-        human_approved=payload.human_approved,
+        human_approved=effective_human_approved,
+        approved_spec_hash=spec_hash if effective_human_approved else None,
         cancel_requested=False,
         retry_count=0,
         max_retries=payload.max_retries,
         total_tasks=len(specs),
         completed_tasks=0,
-        task_specs_json=[s.model_dump() for s in specs],
+        task_specs_json=sanitized_specs,
+        encrypted_task_specs=encrypted_specs,
         structured_output_json={},
     )
 
@@ -860,8 +1055,10 @@ def retry_execution(
     owner_id: uuid.UUID,
     payload: ExecutionRetryRequest | None = None,
     agent: ExecutionAgent | None = None,
+    allow_workflow_approved: bool = False,
+    _from_explicit_approve: bool = False,
 ) -> ExecutionSessionRead:
-    """Retry a FAILED or resume an AWAITING_APPROVAL / QUEUED execution respecting retry limits."""
+    """Retry a FAILED or resume an AWAITING_APPROVAL / QUEUED execution respecting retry limits & approval binding."""
     execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
     if execution.status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.CANCELLED):
         raise ConflictError(
@@ -873,6 +1070,7 @@ def retry_execution(
         ExecutionStatus.QUEUED,
         ExecutionStatus.AWAITING_APPROVAL,
     )
+    previous_status = execution.status
 
     if execution.status == ExecutionStatus.FAILED:
         budget_errors = execution_agent._validator.validate_retry_budget(
@@ -886,21 +1084,76 @@ def retry_execution(
     else:
         attempt_number = execution.retry_count + 1
 
-    if payload and payload.human_approved is not None:
-        execution.human_approved = payload.human_approved
+    granted_perms = set(execution.granted_permissions_json or [])
+    previous_specs = _decrypt_execution_task_specs(execution)
+    previous_hash = _compute_execution_spec_hash(previous_specs, granted_perms)
 
-    specs = [
-        ExecutionTaskSpec.model_validate(item)
-        for item in (execution.task_specs_json or [])
-    ]
-    if payload and payload.task_overrides:
-        specs = _apply_task_overrides(specs, payload.task_overrides)
-        execution.task_specs_json = [s.model_dump() for s in specs]
+    overrides_supplied = bool(payload and payload.task_overrides)
+    if overrides_supplied:
+        assert payload is not None and payload.task_overrides is not None
+        specs = _apply_task_overrides(previous_specs, payload.task_overrides)
+        execution.task_specs_json = [
+            {**s.model_dump(), "tool_arguments": redact_sensitive_data(s.tool_arguments)}
+            for s in specs
+        ]
+        execution.encrypted_task_specs = _encrypt_execution_task_specs(
+            execution.id, owner_id, specs
+        )
+    else:
+        specs = previous_specs
+
+    new_hash = _compute_execution_spec_hash(specs, granted_perms)
+    specs_changed = overrides_supplied or (new_hash != previous_hash)
+    requires_restricted_approval = _specs_require_restricted_tool_approval(
+        specs, agent=execution_agent
+    )
+    any_task_requires_approval = requires_restricted_approval or any(
+        bool(s.requires_human_approval) for s in specs
+    )
+    prior_approval_matches = bool(
+        execution.human_approved
+        and execution.approved_spec_hash == new_hash
+        and not overrides_supplied
+    )
+
+    if allow_workflow_approved:
+        execution.human_approved = True
+        execution.approved_spec_hash = new_hash
+    elif _from_explicit_approve:
+        # POST /api/executions/{id}/approve explicitly binds approval to exact unedited staged specs
+        execution.human_approved = True
+        execution.approved_spec_hash = new_hash
+    elif specs_changed and requires_restricted_approval:
+        # Never inherit prior approval OR let /retry implicitly approve changed restricted specs
+        execution.human_approved = False
+        execution.approved_spec_hash = None
+    elif requires_restricted_approval:
+        if previous_status == ExecutionStatus.AWAITING_APPROVAL and not overrides_supplied:
+            # Explicit approval confirmation on already-paused AWAITING_APPROVAL execution
+            if payload and payload.human_approved is True:
+                execution.human_approved = True
+                execution.approved_spec_hash = new_hash
+            else:
+                execution.human_approved = False
+                execution.approved_spec_hash = None
+        else:
+            # Retrying a FAILED restricted execution only stays approved if exact approved_spec_hash matches
+            if prior_approval_matches:
+                execution.human_approved = True
+            else:
+                execution.human_approved = False
+                execution.approved_spec_hash = None
+    else:
+        # Safe READ / COMPUTE / TRANSFORM tools: preserve normal retry functionality
+        if specs_changed:
+            execution.approved_spec_hash = None
+        if payload and payload.human_approved is not None:
+            execution.human_approved = payload.human_approved
 
     _validate_tool_specs_pre_flight(
         specs,
         agent=execution_agent,
-        granted_permissions=set(execution.granted_permissions_json or []),
+        granted_permissions=granted_perms,
         human_approved=execution.human_approved,
     )
 
@@ -939,6 +1192,37 @@ def retry_execution(
 
     refreshed = _get_owned_execution_or_raise(db, execution.id, owner_id)
     return _serialize_execution_session(refreshed, agent=execution_agent)
+
+
+def approve_execution(
+    db: Session,
+    execution_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+    payload: ExecutionRetryRequest | None = None,
+    agent: ExecutionAgent | None = None,
+) -> ExecutionSessionRead:
+    """Explicitly approve an AWAITING_APPROVAL execution session as its owner and run it."""
+    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    if execution.status != ExecutionStatus.AWAITING_APPROVAL:
+        raise ConflictError(
+            f"Execution '{execution_id}' can only be approved from AWAITING_APPROVAL "
+            f"(current status: {execution.status.value})."
+        )
+    if payload and payload.task_overrides:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot modify task_overrides inside /approve; apply overrides via /retry before approving.",
+        )
+    approve_payload = ExecutionRetryRequest(human_approved=True, task_overrides=None)
+    return retry_execution(
+        db,
+        execution_id,
+        owner_id=owner_id,
+        payload=approve_payload,
+        agent=agent,
+        _from_explicit_approve=True,
+    )
 
 
 def _ensure_execution_deletable(execution: ExecutionSession) -> None:

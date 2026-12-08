@@ -16,13 +16,68 @@ from ai_engine.execution.tool_registry import (
     ToolApprovalRequiredError,
     ToolExecutionError,
 )
+from ai_engine.tools.schemas import redact_sensitive_data, redact_sensitive_text
+
+
+def _execute_via_external_tool(
+    executor: Any,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    granted_permissions: set[str],
+    human_approved: bool,
+    should_cancel: Callable[[], bool] | None,
+) -> ToolInvocationResult:
+    """Bridge Phase 9 external tool execution cleanly into ExecutionEngine ToolInvocationResult."""
+    from ai_engine.tools import ExternalToolApprovalRequiredError, ExternalToolError
+
+    perms = set(granted_permissions)
+    if "COMPUTE" in perms or "TRANSFORM" in perms:
+        perms.add("READ")
+    try:
+        res = executor.execute(
+            tool_name,
+            tool_args,
+            granted_permissions=perms,
+            human_approved=human_approved,
+            should_cancel=should_cancel,
+        )
+    except ExternalToolApprovalRequiredError as exc:
+        raise ToolApprovalRequiredError(str(exc)) from exc
+    except ExternalToolError as exc:
+        raise ToolExecutionError(str(exc)) from exc
+
+    mapped_perm = "WRITE" if "WRITE" in perms and not res.success else "READ"
+    entry = executor._registry._tools.get(tool_name)
+    requires_app = entry.definition.requires_approval if entry else False
+    raw_perm = entry.definition.permission_level if entry else mapped_perm
+    exec_perm = "WRITE" if raw_perm in {"WRITE", "DESTRUCTIVE"} else "READ"
+    if not res.success:
+        raise ToolExecutionError(res.error_message or f"External tool '{tool_name}' failed.")
+    return ToolInvocationResult(
+        tool_name=tool_name,
+        permission=exec_perm,  # type: ignore[arg-type]
+        requires_approval=requires_app,
+        human_approved=human_approved,
+        success=True,
+        arguments=res.redacted_arguments,
+        output=res.output,
+        error_message=None,
+        duration_ms=res.duration_ms,
+    )
 
 
 class ExecutionEngine:
     """Executes authorized tasks sequentially via SafeToolRegistry with cancellation and HITL checks."""
 
-    def __init__(self, tool_registry: SafeToolRegistry) -> None:
+    def __init__(
+        self,
+        tool_registry: SafeToolRegistry,
+        *,
+        external_tool_executor: Any | None = None,
+    ) -> None:
         self._tool_registry = tool_registry
+        self._external_tool_executor = external_tool_executor
 
     def run(
         self,
@@ -107,6 +162,9 @@ class ExecutionEngine:
                 )
 
             tool_name, tool_args = resolve_task_tool(task)
+            safe_tool_args = redact_sensitive_data(tool_args)
+            if not isinstance(safe_tool_args, dict):
+                safe_tool_args = {}
             _emit(
                 "INFO",
                 "task_started",
@@ -135,7 +193,7 @@ class ExecutionEngine:
                         attempt_number=attempt_number,
                         status="AWAITING_APPROVAL",
                         tool_name=tool_name,
-                        tool_input=tool_args,
+                        tool_input=safe_tool_args,
                         error_message=msg,
                     )
                 )
@@ -156,19 +214,38 @@ class ExecutionEngine:
                 )
 
             try:
-                tool_res = self._tool_registry.execute(
-                    tool_name,
-                    tool_args,
-                    granted_permissions=granted_permissions,
-                    human_approved=human_approved,
-                )
+                if (
+                    self._external_tool_executor is not None
+                    and tool_name not in self._tool_registry._tools
+                    and tool_name in self._external_tool_executor._registry._tools
+                ):
+                    tool_res = _execute_via_external_tool(
+                        self._external_tool_executor,
+                        tool_name,
+                        tool_args,
+                        granted_permissions=granted_permissions,
+                        human_approved=human_approved,
+                        should_cancel=should_cancel,
+                    )
+                else:
+                    tool_res = self._tool_registry.execute(
+                        tool_name,
+                        tool_args,
+                        granted_permissions=granted_permissions,
+                        human_approved=human_approved,
+                    )
                 tool_records.append(tool_res)
                 completed_count += 1
+                safe_output = redact_sensitive_data(tool_res.output)
+                if not isinstance(safe_output, dict):
+                    safe_output = {"result": safe_output}
+                tool_res.arguments = dict(safe_tool_args)
+                tool_res.output = safe_output
                 task_summary = {
                     "task_id": task.task_id,
                     "task_title": task.title,
                     "tool_name": tool_res.tool_name,
-                    "output": tool_res.output,
+                    "output": safe_output,
                 }
                 outputs_by_task.append(task_summary)
                 attempts.append(
@@ -179,8 +256,8 @@ class ExecutionEngine:
                         attempt_number=attempt_number,
                         status="SUCCEEDED",
                         tool_name=tool_res.tool_name,
-                        tool_input=tool_args,
-                        tool_output=tool_res.output,
+                        tool_input=safe_tool_args,
+                        tool_output=safe_output,
                         structured_output=task_summary,
                         tool_record=tool_res,
                     )
@@ -193,10 +270,11 @@ class ExecutionEngine:
                     details={"duration_ms": tool_res.duration_ms},
                 )
             except ToolApprovalRequiredError as exc:
+                safe_msg = redact_sensitive_text(str(exc))
                 _emit(
                     "WARNING",
                     "awaiting_human_approval",
-                    str(exc),
+                    safe_msg,
                     task_id=task.task_id,
                     details={"tool_name": tool_name},
                 )
@@ -208,8 +286,8 @@ class ExecutionEngine:
                         attempt_number=attempt_number,
                         status="AWAITING_APPROVAL",
                         tool_name=tool_name,
-                        tool_input=tool_args,
-                        error_message=str(exc),
+                        tool_input=safe_tool_args,
+                        error_message=safe_msg,
                     )
                 )
                 return ExecutionEngineResult(
@@ -225,10 +303,10 @@ class ExecutionEngine:
                         "pending_approval_task": task.title,
                         "task_results": outputs_by_task,
                     },
-                    error_message=str(exc),
+                    error_message=safe_msg,
                 )
             except ToolExecutionError as exc:
-                err_msg = str(exc)
+                err_msg = redact_sensitive_text(str(exc))
                 meta = self._tool_registry._tools.get(tool_name)
                 failed_record = ToolInvocationResult(
                     tool_name=tool_name,
@@ -236,7 +314,7 @@ class ExecutionEngine:
                     requires_approval=meta.metadata.requires_approval if meta else False,
                     human_approved=human_approved,
                     success=False,
-                    arguments=tool_args,
+                    arguments=safe_tool_args,
                     output={},
                     error_message=err_msg,
                     duration_ms=0.0,
@@ -257,7 +335,7 @@ class ExecutionEngine:
                         attempt_number=attempt_number,
                         status="FAILED",
                         tool_name=tool_name,
-                        tool_input=tool_args,
+                        tool_input=safe_tool_args,
                         error_message=err_msg,
                         tool_record=failed_record,
                     )

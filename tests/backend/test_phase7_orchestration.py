@@ -44,6 +44,10 @@ def isolated_orchestration_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("JWT_SECRET_KEY", "phase7-test-secret-key-at-least-32-chars")
+    monkeypatch.setenv(
+        "AGENTFLOW_WORKFLOW_ENCRYPTION_KEY",
+        "phase7-test-workflow-encryption-key-32ch",
+    )
     monkeypatch.setenv("AGENTFLOW_LLM_PROVIDER", "fallback")
     monkeypatch.delenv("AGENTFLOW_LLM_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)

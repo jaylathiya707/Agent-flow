@@ -93,6 +93,10 @@ class ExecutionSession(Base, TimestampMixin):
         server_default=text("false"),
         nullable=False,
     )
+    approved_spec_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
     cancel_requested: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -129,6 +133,10 @@ class ExecutionSession(Base, TimestampMixin):
         JSON,
         nullable=False,
         default=list,
+    )
+    encrypted_task_specs: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
     )
     structured_output_json: Mapped[dict[str, Any]] = mapped_column(
         JSON,

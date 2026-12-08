@@ -11,6 +11,11 @@ import type {
   ExecutionSession,
   ExecutionStartPayload,
   ExecutionStatus,
+  ExternalToolDefinition,
+  ExternalToolExecutePayload,
+  ExternalToolExecution,
+  ExternalToolExecutionListResponse,
+  ExternalToolListResponse,
   HealthResponse,
   KnowledgeDocumentDetail,
   KnowledgeDocumentListResponse,
@@ -748,5 +753,85 @@ export async function searchMemories(payload: {
   return apiRequest<MemorySearchResponse>("/api/memory/memories/search", {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchExternalTools(
+  params: { category?: string } = {},
+  signal?: AbortSignal
+): Promise<ExternalToolListResponse> {
+  return apiRequest<ExternalToolListResponse>(
+    "/api/tools",
+    { method: "GET", signal },
+    { category: params.category }
+  );
+}
+
+export async function toggleExternalToolStatus(
+  toolId: string,
+  enabled: boolean
+): Promise<ExternalToolDefinition> {
+  return apiRequest<ExternalToolDefinition>(`/api/tools/${toolId}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function executeExternalTool(
+  payload: ExternalToolExecutePayload
+): Promise<ExternalToolExecution> {
+  return apiRequest<ExternalToolExecution>("/api/tools/execute", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchExternalToolHistory(
+  params: { tool_id?: string; status?: string; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<ExternalToolExecutionListResponse> {
+  return apiRequest<ExternalToolExecutionListResponse>(
+    "/api/tools/executions/history",
+    { method: "GET", signal },
+    {
+      tool_id: params.tool_id,
+      status: params.status,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function approveExternalToolExecution(
+  executionId: string,
+  reason?: string
+): Promise<ExternalToolExecution> {
+  return apiRequest<ExternalToolExecution>(`/api/tools/executions/${executionId}/approve`, {
+    method: "POST",
+    body: reason ? JSON.stringify({ reason }) : undefined,
+  });
+}
+
+export async function rejectExternalToolExecution(
+  executionId: string,
+  reason?: string
+): Promise<ExternalToolExecution> {
+  return apiRequest<ExternalToolExecution>(`/api/tools/executions/${executionId}/reject`, {
+    method: "POST",
+    body: reason ? JSON.stringify({ reason }) : undefined,
+  });
+}
+
+export async function cancelExternalToolExecution(
+  executionId: string
+): Promise<ExternalToolExecution> {
+  return apiRequest<ExternalToolExecution>(`/api/tools/executions/${executionId}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function deleteExternalToolExecution(executionId: string): Promise<void> {
+  return apiRequest<void>(`/api/tools/executions/${executionId}`, {
+    method: "DELETE",
   });
 }

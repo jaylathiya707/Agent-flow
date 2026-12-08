@@ -59,7 +59,7 @@ from app.services.exceptions import (  # noqa: E402
     ResourceNotFoundError,
     ServiceDatabaseError,
 )
-from app.services import memory_service, research_service  # noqa: E402
+from app.services import memory_service, research_service, tool_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +216,25 @@ def generate_and_save_plan(
         formatted = format_rag_context_prompt(packet)
         rag_context_text = formatted or None
 
+    tool_context_lines: list[str] = []
+    if getattr(payload, "include_tool_catalog", True):
+        catalog = tool_service.list_tools(db, owner_id=owner_id)
+        enabled_tools = [f"{t.tool_id} ({t.permission_level})" for t in catalog.items if t.enabled]
+        if enabled_tools:
+            tool_context_lines.append("Enabled tools: " + ", ".join(enabled_tools))
+    for exec_id in getattr(payload, "tool_execution_ids", []) or []:
+        try:
+            exec_rec = tool_service.get_tool_execution_detail(
+                db, execution_id=exec_id, owner_id=owner_id
+            )
+            if exec_rec.status.value == "SUCCEEDED":
+                tool_context_lines.append(
+                    f"Tool result [{exec_rec.tool_id}]: {str(exec_rec.output)[:300]}"
+                )
+        except Exception:
+            pass
+    tool_context_text = "\n".join(tool_context_lines) or None
+
     result = planner_agent.generate_plan(
         payload.goal,
         constraints=payload.constraints,
@@ -225,6 +244,7 @@ def generate_and_save_plan(
         timeout_seconds=settings.llm_timeout_seconds,
         research_context=research_context,
         rag_context=rag_context_text,
+        tool_context=tool_context_text,
     )
     plan = result.plan
 

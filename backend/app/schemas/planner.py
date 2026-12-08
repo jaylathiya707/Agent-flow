@@ -28,6 +28,8 @@ class PlannerGenerateRequest(BaseModel):
     research_context: ResearchContextInput | None = None
     project_id: uuid.UUID | None = None
     use_rag: bool = True
+    include_tool_catalog: bool = True
+    tool_execution_ids: list[uuid.UUID] = Field(default_factory=list)
 
     @field_validator("goal")
     @classmethod

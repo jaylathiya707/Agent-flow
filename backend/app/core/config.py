@@ -24,6 +24,8 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "<jwt-secret>",
     "<secret>",
     "<llm-api-key>",
+    "<workflow-encryption-key>",
+    "<encryption-key>",
 )
 
 
@@ -72,6 +74,13 @@ class _FilteredEnvSettingsSource(PydanticBaseSettingsSource):
     _PROTECTED_KEYS: tuple[tuple[str, ...], ...] = (
         ("database_url", "DATABASE_URL", "AGENTFLOW_DATABASE_URL"),
         ("jwt_secret_key", "JWT_SECRET_KEY", "AGENTFLOW_JWT_SECRET_KEY"),
+        (
+            "workflow_encryption_key",
+            "WORKFLOW_ENCRYPTION_KEY",
+            "AGENTFLOW_WORKFLOW_ENCRYPTION_KEY",
+        ),
+        ("web_search_api_key", "WEB_SEARCH_API_KEY", "AGENTFLOW_WEB_SEARCH_API_KEY"),
+        ("web_search_provider", "AGENTFLOW_WEB_SEARCH_PROVIDER"),
     )
 
     def __init__(self, wrapped: PydanticBaseSettingsSource) -> None:
@@ -80,7 +89,17 @@ class _FilteredEnvSettingsSource(PydanticBaseSettingsSource):
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         value, field_key, is_complex = self._wrapped.get_field_value(field, field_name)
-        if field_name in {"database_url", "jwt_secret_key"} and isinstance(value, str):
+        if (
+            field_name
+            in {
+                "database_url",
+                "jwt_secret_key",
+                "workflow_encryption_key",
+                "web_search_api_key",
+                "web_search_provider",
+            }
+            and isinstance(value, str)
+        ):
             if not value.strip() or _contains_placeholder(value):
                 return None, field_key, False
         return value, field_key, is_complex
@@ -165,6 +184,27 @@ class Settings(BaseSettings):
     rag_chunk_overlap: int = 150
     rag_default_top_k: int = 5
 
+    # External Tool Integration settings (Phase 9; never hardcode search/API credentials)
+    web_search_provider: str = "none"
+    web_search_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTFLOW_WEB_SEARCH_API_KEY", "WEB_SEARCH_API_KEY"),
+    )
+    web_search_base_url: str | None = None
+    http_tool_allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    http_tool_allowed_ports: Annotated[tuple[int, ...], NoDecode] = (80, 443)
+    http_tool_max_response_bytes: int = 262144
+    external_tool_timeout_seconds: float = 10.0
+
+    # Workflow secret encryption key (Phase 9 Security Remediation; AES-256-GCM at rest)
+    workflow_encryption_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "AGENTFLOW_WORKFLOW_ENCRYPTION_KEY",
+            "WORKFLOW_ENCRYPTION_KEY",
+        ),
+    )
+
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
         env_file_encoding="utf-8",
@@ -189,13 +229,22 @@ class Settings(BaseSettings):
             file_secret_settings,
         )
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "http_tool_allowed_hosts", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: str | list[str]) -> list[str]:
-        """Support comma-separated origins in environment variables."""
+        """Support comma-separated origins/hosts in environment variables."""
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
-        return value
+        return value or []
+
+    @field_validator("http_tool_allowed_ports", mode="before")
+    @classmethod
+    def parse_allowed_ports(cls, value: str | tuple[int, ...] | list[int]) -> tuple[int, ...]:
+        """Parse comma-separated allowed HTTP destination ports."""
+        if isinstance(value, str):
+            ports = [int(p.strip()) for p in value.split(",") if p.strip()]
+            return tuple(ports) if ports else (80, 443)
+        return tuple(int(p) for p in value) if value else (80, 443)
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -235,15 +284,31 @@ class Settings(BaseSettings):
 
         return stripped
 
-    @field_validator("llm_api_key", mode="before")
+    @field_validator("llm_api_key", "web_search_api_key", mode="before")
     @classmethod
     def normalize_llm_api_key(cls, value: str | None) -> str | None:
-        """Treat blank or template-placeholder LLM API keys as unset."""
+        """Treat blank or template-placeholder external API keys as unset."""
         if not isinstance(value, str):
             return value
         stripped = value.strip()
         if not stripped or _contains_placeholder(stripped):
             return None
+        return stripped
+
+    @field_validator("workflow_encryption_key", mode="before")
+    @classmethod
+    def normalize_workflow_encryption_key(cls, value: str | None) -> str | None:
+        """Normalize workflow encryption key and reject template placeholders."""
+        if not isinstance(value, str):
+            return value
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if _contains_placeholder(stripped):
+            raise ValueError(
+                "Workflow encryption key contains a template placeholder. "
+                "Set AGENTFLOW_WORKFLOW_ENCRYPTION_KEY in your environment or .env file."
+            )
         return stripped
 
     def require_database_url(self) -> str:
@@ -263,6 +328,20 @@ class Settings(BaseSettings):
                 "JWT_SECRET_KEY in your environment or root .env file."
             )
         return self.jwt_secret_key
+
+    def require_workflow_encryption_key(self) -> str:
+        """Validate and return the dedicated workflow AES-256-GCM encryption key (fail-closed)."""
+        from ai_engine.orchestration.secret_crypto import (
+            WorkflowEncryptionKeyError,
+            derive_aes256_key,
+        )
+
+        try:
+            derive_aes256_key(self.workflow_encryption_key)
+        except WorkflowEncryptionKeyError as exc:
+            raise ValueError(str(exc)) from exc
+        assert self.workflow_encryption_key is not None
+        return self.workflow_encryption_key
 
 
 def _get_env_cache_key() -> tuple[str | None, int | None]:

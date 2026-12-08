@@ -78,6 +78,7 @@ class WorkflowRun(Base, TimestampMixin):
     max_tasks: Mapped[int] = mapped_column(Integer, default=10, server_default=text("10"), nullable=False)
     granted_permissions_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     task_overrides_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    encrypted_task_overrides: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     current_stage: Mapped[str] = mapped_column(
         String(64),
@@ -106,6 +107,8 @@ class WorkflowRun(Base, TimestampMixin):
         nullable=False,
     )
     approval_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved_spec_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tool_approval_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_requested: Mapped[bool] = mapped_column(
         Boolean,

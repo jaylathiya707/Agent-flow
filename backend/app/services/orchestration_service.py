@@ -1,6 +1,7 @@
 """Persistence, ownership, HITL approval, resume, retry, and cancel services for Phase 7 LangGraph Orchestration."""
 
 from datetime import datetime, timezone
+import hmac
 import logging
 from pathlib import Path
 import sys
@@ -21,6 +22,16 @@ from ai_engine.orchestration import (  # noqa: E402
     OrchestrationState,
     SQLAlchemyCheckpointSaver,
 )
+from ai_engine.orchestration.secret_crypto import (  # noqa: E402
+    WorkflowEncryptionError,
+    WorkflowEncryptionKeyError,
+    WorkflowSecretIntegrityError,
+    canonical_sha256,
+    decrypt_json_payload,
+    encrypt_json_payload,
+)
+from ai_engine.tools import redact_sensitive_data, redact_sensitive_text  # noqa: E402
+from app.core.config import get_settings  # noqa: E402
 from app.db.session import get_session_factory  # noqa: E402
 from app.models.enums import MemoryScope, WorkflowStatus  # noqa: E402
 from app.models.execution import ExecutionSession  # noqa: E402
@@ -49,11 +60,13 @@ from app.schemas.planner import (  # noqa: E402
     PlannerValidateRequest,
 )
 from app.schemas.research import ResearchGenerateRequest  # noqa: E402
+from app.schemas.tools import ExternalToolExecuteRequest  # noqa: E402
 from app.services import (  # noqa: E402
     execution_service,
     memory_service,
     planner_service,
     research_service,
+    tool_service,
 )
 from app.services.memory_service import MemoryValidationError  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
@@ -61,6 +74,8 @@ from app.services.exceptions import (  # noqa: E402
     ForbiddenError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
+    WorkflowSecurityConfigurationError,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,11 +113,262 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _require_workflow_encryption_key() -> str:
+    """Validate and return configured AES-256-GCM key, failing closed if missing/invalid."""
+    try:
+        return get_settings().require_workflow_encryption_key()
+    except ValueError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _redact_task_overrides_list(overrides: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    redacted: list[dict[str, Any]] = []
+    for ov in overrides or []:
+        if not isinstance(ov, dict):
+            continue
+        item = dict(ov)
+        if "tool_arguments" in item and isinstance(item["tool_arguments"], dict):
+            item["tool_arguments"] = redact_sensitive_data(item["tool_arguments"])
+        redacted.append(item)
+    return redacted
+
+
+def _encrypt_task_overrides(workflow_id: uuid.UUID, overrides: list[dict[str, Any]]) -> str:
+    enc_key = _require_workflow_encryption_key()
+    return encrypt_json_payload(
+        overrides,
+        encryption_key=enc_key,
+        aad=f"wf:{workflow_id}:task_overrides",
+    )
+
+
+def _decrypt_task_overrides(row: WorkflowRun) -> list[dict[str, Any]]:
+    if not row.encrypted_task_overrides:
+        return list(row.task_overrides_json or [])
+    enc_key = _require_workflow_encryption_key()
+    try:
+        decrypted = decrypt_json_payload(
+            row.encrypted_task_overrides,
+            encryption_key=enc_key,
+            aad=f"wf:{row.id}:task_overrides",
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowSecretIntegrityError as exc:
+        raise WorkflowIntegrityError(
+            "Encrypted workflow task overrides failed integrity verification."
+        ) from exc
+    if not isinstance(decrypted, list):
+        raise WorkflowIntegrityError("Decrypted workflow task overrides payload is malformed.")
+    return decrypted
+
+
+def _canonical_override_item(ov: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "task_id": str(ov.get("task_id") or ""),
+        "tool_name": str(ov.get("tool_name") or ""),
+        "tool_arguments": dict(ov.get("tool_arguments") or {}),
+        "requires_human_approval": ov.get("requires_human_approval"),
+    }
+
+
+def _compute_workflow_spec_hash(
+    *,
+    workflow_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    planning_session_id: uuid.UUID | None,
+    granted_permissions: list[str],
+    task_overrides: list[dict[str, Any]],
+) -> str:
+    """Compute canonical SHA-256 hash binding workflow approval to exact specs & permissions."""
+    return canonical_sha256(
+        {
+            "workflow_id": str(workflow_id),
+            "owner_id": str(owner_id),
+            "planning_session_id": str(planning_session_id or ""),
+            "granted_permissions": sorted({str(p).upper() for p in granted_permissions}),
+            "task_overrides": [_canonical_override_item(ov) for ov in (task_overrides or [])],
+        }
+    )
+
+
+def _compute_tool_approval_hash(
+    *,
+    workflow_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    granted_permissions: list[str],
+    pending_items: list[dict[str, Any]],
+) -> str:
+    """Bind workflow TOOL_APPROVAL to exact pending tool IDs, permissions & arguments."""
+    normalized = [
+        {
+            "tool_id": str(item.get("tool_id") or ""),
+            "permission_level": str(item.get("permission_level") or ""),
+            "arguments": dict(item.get("arguments") or {}),
+        }
+        for item in (pending_items or [])
+    ]
+    return canonical_sha256(
+        {
+            "workflow_id": str(workflow_id),
+            "owner_id": str(owner_id),
+            "granted_permissions": sorted({str(p).upper() for p in granted_permissions}),
+            "pending_items": normalized,
+        }
+    )
+
+
+def _workflow_overrides_require_restricted_approval(
+    overrides: list[dict[str, Any]],
+    *,
+    owner_id: uuid.UUID,
+) -> bool:
+    """Return True if any workflow task override targets a restricted WRITE/DESTRUCTIVE/HITL tool."""
+    if not overrides:
+        return False
+    exec_agent = execution_service.build_execution_agent_for_user(owner_id)
+    for ov in overrides:
+        if ov.get("requires_human_approval") is True:
+            return True
+        tool_name = str(ov.get("tool_name") or "").strip()
+        if not tool_name:
+            continue
+        if tool_name in exec_agent._tool_registry._tools:
+            meta = exec_agent._tool_registry.get_tool_metadata(tool_name)
+            if meta.requires_approval or meta.permission == "WRITE":
+                return True
+        elif (
+            exec_agent._external_tool_executor is not None
+            and tool_name in exec_agent._external_tool_executor._registry._tools
+        ):
+            defn = exec_agent._external_tool_executor._registry.get_entry(tool_name).definition
+            if defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}:
+                return True
+        else:
+            return True
+    return False
+
+
 class _BackendOrchestrationServiceAdapter:
     """Connects LangGraph nodes directly to AgentFlow backend service modules."""
 
     def __init__(self, db: Session) -> None:
         self._db = db
+
+    def prepare_external_tools(
+        self,
+        *,
+        owner_id: str,
+        workflow_id: str,
+        tool_requests: list[dict[str, Any]],
+        granted_permissions: list[str],
+    ) -> dict[str, Any]:
+        _ = workflow_id
+        owner_uuid = uuid.UUID(owner_id)
+        reg = tool_service.build_external_tool_registry_for_user(owner_uuid)
+        overrides = tool_service._load_user_overrides(self._db, owner_uuid)
+        granted = {str(p).upper() for p in granted_permissions}
+        if "COMPUTE" in granted or "TRANSFORM" in granted:
+            granted.add("READ")
+
+        approval_required = False
+        pending_items: list[dict[str, Any]] = []
+        for idx, req in enumerate(tool_requests):
+            tool_id = str(req.get("tool_id") or "").strip()
+            args = dict(req.get("arguments") or {})
+            entry = reg.get_entry(tool_id, overrides=overrides)
+            defn = entry.definition
+            if not defn.enabled:
+                raise ValueError(f"Tool '{tool_id}' is disabled for your account.")
+            if defn.permission_level not in granted:
+                raise ValueError(
+                    f"Permission '{defn.permission_level}' must be granted for tool '{tool_id}'."
+                )
+            reg.validate_input(entry, args)
+            if not defn.configured:
+                raise ValueError(defn.configuration_note or f"Tool '{tool_id}' is not configured.")
+            needs_app = defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}
+            if needs_app:
+                approval_required = True
+            pending_items.append(
+                {
+                    "index": idx,
+                    "tool_id": tool_id,
+                    "permission_level": defn.permission_level,
+                    "requires_approval": needs_app,
+                    "granted_permissions": sorted(granted),
+                    "arguments": args,
+                }
+            )
+        return {"approval_required": approval_required, "pending_items": pending_items}
+
+    def execute_prepared_tools(
+        self,
+        *,
+        owner_id: str,
+        workflow_id: str,
+        pending_items: list[dict[str, Any]],
+        human_approved: bool,
+    ) -> list[dict[str, Any]]:
+        owner_uuid = uuid.UUID(owner_id)
+        wf_uuid = uuid.UUID(workflow_id)
+        wf_row = _get_owned_workflow_or_raise(self._db, wf_uuid, owner_uuid)
+        needs_restricted = any(bool(item.get("requires_approval")) for item in (pending_items or []))
+        verified_tool_approval = False
+        if needs_restricted:
+            if not human_approved or not wf_row.tool_approval_hash:
+                raise WorkflowIntegrityError(
+                    "Restricted workflow external tool execution requires verified owner approval."
+                )
+            expected_tool_hash = _compute_tool_approval_hash(
+                workflow_id=wf_uuid,
+                owner_id=owner_uuid,
+                granted_permissions=list(wf_row.granted_permissions_json or []),
+                pending_items=pending_items,
+            )
+            if not hmac.compare_digest(wf_row.tool_approval_hash, expected_tool_hash):
+                raise WorkflowIntegrityError(
+                    "Workflow external tool approval hash mismatch; execution blocked."
+                )
+            verified_tool_approval = True
+
+        results: list[dict[str, Any]] = []
+        for item in pending_items:
+            tool_id = str(item["tool_id"])
+            perms = [
+                p
+                for p in item.get("granted_permissions", ["READ"])
+                if p in {"READ", "WRITE", "DESTRUCTIVE"}
+            ] or ["READ"]
+            exec_res = tool_service.request_tool_execution(
+                self._db,
+                owner_id=owner_uuid,
+                payload=ExternalToolExecuteRequest(
+                    tool_id=tool_id,
+                    arguments=dict(item.get("arguments") or {}),
+                    granted_permissions=perms,  # type: ignore[arg-type]
+                    workflow_run_id=wf_uuid,
+                    requested_by_agent="orchestration",
+                ),
+                allow_pre_approved=verified_tool_approval,
+                approved_by_user_id=owner_uuid if verified_tool_approval else None,
+            )
+            results.append(
+                {
+                    "execution_id": str(exec_res.id),
+                    "tool_id": exec_res.tool_id,
+                    "status": exec_res.status.value,
+                    "output": exec_res.output,
+                    "error_message": exec_res.error_message,
+                }
+            )
+            if exec_res.status.value == "FAILED":
+                raise RuntimeError(
+                    redact_sensitive_text(
+                        exec_res.error_message or f"Workflow external tool '{tool_id}' failed."
+                    )
+                )
+        return results
 
     def run_research(
         self,
@@ -113,6 +379,7 @@ class _BackendOrchestrationServiceAdapter:
         preferred_tech_stack: str | None,
         project_id: str | None = None,
         use_rag: bool = True,
+        use_web_search: bool = False,
     ) -> dict[str, Any]:
         res = research_service.generate_and_save_research(
             self._db,
@@ -123,6 +390,7 @@ class _BackendOrchestrationServiceAdapter:
                 preferred_tech_stack=preferred_tech_stack,
                 project_id=uuid.UUID(project_id) if project_id else None,
                 use_rag=use_rag,
+                use_web_search=use_web_search,
             ),
         )
         return res.model_dump(mode="json")
@@ -138,7 +406,9 @@ class _BackendOrchestrationServiceAdapter:
         research_report_id: str | None,
         project_id: str | None = None,
         use_rag: bool = True,
+        tool_execution_ids: list[str] | None = None,
     ) -> dict[str, Any]:
+        exec_uuids = [uuid.UUID(x) for x in (tool_execution_ids or [])]
         plan = planner_service.generate_and_save_plan(
             self._db,
             owner_id=uuid.UUID(owner_id),
@@ -152,6 +422,7 @@ class _BackendOrchestrationServiceAdapter:
                 ),
                 project_id=uuid.UUID(project_id) if project_id else None,
                 use_rag=use_rag,
+                tool_execution_ids=exec_uuids,
             ),
         )
         return plan.model_dump(mode="json")
@@ -196,6 +467,55 @@ class _BackendOrchestrationServiceAdapter:
             "plan_payload": dumped,
         }
 
+    def _verify_workflow_execution_approval(
+        self,
+        *,
+        owner_uuid: uuid.UUID,
+        workflow_id: str | None,
+        planning_session_id: uuid.UUID | None,
+        granted_permissions: list[str],
+        raw_overrides: list[dict[str, Any]],
+        caller_approved: bool,
+    ) -> bool:
+        """Never trust caller-supplied human_approved alone; verify DB WorkflowRun approval hash."""
+        if not workflow_id:
+            return False
+        wf_row = _get_owned_workflow_or_raise(self._db, uuid.UUID(workflow_id), owner_uuid)
+        if wf_row.workflow_status not in (
+            WorkflowStatus.APPROVED,
+            WorkflowStatus.RUNNING,
+            WorkflowStatus.FAILED,
+        ):
+            raise WorkflowIntegrityError("Workflow is not in an executable approved state.")
+
+        is_restricted = _workflow_overrides_require_restricted_approval(
+            raw_overrides, owner_id=owner_uuid
+        )
+        if wf_row.approved_spec_hash and wf_row.approval_decision == "APPROVED":
+            expected_hash = _compute_workflow_spec_hash(
+                workflow_id=wf_row.id,
+                owner_id=owner_uuid,
+                planning_session_id=planning_session_id or wf_row.planning_session_id,
+                granted_permissions=granted_permissions,
+                task_overrides=raw_overrides,
+            )
+            if hmac.compare_digest(wf_row.approved_spec_hash, expected_hash):
+                return bool(caller_approved)
+            if is_restricted or wf_row.workflow_status in (
+                WorkflowStatus.APPROVED,
+                WorkflowStatus.RUNNING,
+            ):
+                raise WorkflowIntegrityError(
+                    "Workflow approval hash mismatch; execution overrides require fresh approval."
+                )
+            return False
+
+        if is_restricted:
+            raise WorkflowIntegrityError(
+                "Restricted workflow execution requires bound owner approval hash."
+            )
+        return False
+
     def run_execution(
         self,
         *,
@@ -205,22 +525,35 @@ class _BackendOrchestrationServiceAdapter:
         max_retries: int,
         task_overrides: list[dict[str, Any]] | None,
         human_approved: bool,
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
+        owner_uuid = uuid.UUID(owner_id)
+        plan_uuid = uuid.UUID(planning_session_id)
+        raw_overrides = list(task_overrides or [])
+        verified_approved = self._verify_workflow_execution_approval(
+            owner_uuid=owner_uuid,
+            workflow_id=workflow_id,
+            planning_session_id=plan_uuid,
+            granted_permissions=list(granted_permissions),
+            raw_overrides=raw_overrides,
+            caller_approved=human_approved,
+        )
         overrides = (
-            [ExecutionTaskOverride.model_validate(item) for item in task_overrides]
-            if task_overrides
+            [ExecutionTaskOverride.model_validate(item) for item in raw_overrides]
+            if raw_overrides
             else None
         )
         exec_read = execution_service.start_execution(
             self._db,
-            owner_id=uuid.UUID(owner_id),
+            owner_id=owner_uuid,
             payload=ExecutionStartRequest(
-                planning_session_id=uuid.UUID(planning_session_id),
+                planning_session_id=plan_uuid,
                 granted_permissions=granted_permissions,  # type: ignore[arg-type]
                 max_retries=max_retries,
                 task_overrides=overrides,
-                human_approved=human_approved,
+                human_approved=verified_approved,
             ),
+            allow_workflow_approved=verified_approved,
         )
         return exec_read.model_dump(mode="json")
 
@@ -231,20 +564,36 @@ class _BackendOrchestrationServiceAdapter:
         execution_session_id: str,
         human_approved: bool,
         task_overrides: list[dict[str, Any]] | None,
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
+        owner_uuid = uuid.UUID(owner_id)
+        exec_uuid = uuid.UUID(execution_session_id)
+        raw_overrides = list(task_overrides or [])
+        verified_approved = False
+        if workflow_id:
+            wf_row = _get_owned_workflow_or_raise(self._db, uuid.UUID(workflow_id), owner_uuid)
+            verified_approved = self._verify_workflow_execution_approval(
+                owner_uuid=owner_uuid,
+                workflow_id=workflow_id,
+                planning_session_id=wf_row.planning_session_id,
+                granted_permissions=list(wf_row.granted_permissions_json or []),
+                raw_overrides=raw_overrides,
+                caller_approved=human_approved,
+            )
         overrides = (
-            [ExecutionTaskOverride.model_validate(item) for item in task_overrides]
-            if task_overrides
+            [ExecutionTaskOverride.model_validate(item) for item in raw_overrides]
+            if raw_overrides
             else None
         )
         exec_read = execution_service.retry_execution(
             self._db,
-            uuid.UUID(execution_session_id),
-            owner_id=uuid.UUID(owner_id),
+            exec_uuid,
+            owner_id=owner_uuid,
             payload=ExecutionRetryRequest(
-                human_approved=human_approved,
+                human_approved=True if verified_approved else None,
                 task_overrides=overrides,
             ),
+            allow_workflow_approved=verified_approved,
         )
         return exec_read.model_dump(mode="json")
 
@@ -268,10 +617,15 @@ def _build_orchestrator(
     services: Any | None = None,
 ) -> MultiAgentOrchestrator:
     adapter = services or _BackendOrchestrationServiceAdapter(db)
-    checkpointer = SQLAlchemyCheckpointSaver(
-        session_factory=get_session_factory(),
-        checkpoint_model=WorkflowCheckpoint,
-    )
+    encryption_key = _require_workflow_encryption_key()
+    try:
+        checkpointer = SQLAlchemyCheckpointSaver(
+            session_factory=get_session_factory(),
+            checkpoint_model=WorkflowCheckpoint,
+            encryption_key=encryption_key,
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
     return MultiAgentOrchestrator(adapter, checkpointer=checkpointer)
 
 
@@ -359,15 +713,19 @@ def _sync_workflow_from_state(row: WorkflowRun, state: dict[str, Any]) -> None:
     if "plan_summary" in state and state["plan_summary"] is not None:
         row.plan_summary_json = state["plan_summary"]
     if "execution_summary" in state and state["execution_summary"] is not None:
-        row.execution_summary_json = state["execution_summary"]
+        safe_exec = redact_sensitive_data(state["execution_summary"])
+        row.execution_summary_json = safe_exec if isinstance(safe_exec, dict) else {}
     if "messages" in state:
-        row.messages_json = list(state["messages"] or [])
+        safe_msgs = redact_sensitive_data(list(state["messages"] or []))
+        row.messages_json = safe_msgs if isinstance(safe_msgs, list) else []
     if "errors" in state:
-        row.errors_json = list(state["errors"] or [])
+        row.errors_json = [redact_sensitive_text(str(err)) for err in (state["errors"] or [])]
     if "stage_history" in state:
-        row.stage_history_json = list(state["stage_history"] or [])
+        safe_hist = redact_sensitive_data(list(state["stage_history"] or []))
+        row.stage_history_json = safe_hist if isinstance(safe_hist, list) else []
     if "final_result" in state and state["final_result"] is not None:
-        row.final_result_json = dict(state["final_result"])
+        safe_final = redact_sensitive_data(dict(state["final_result"]))
+        row.final_result_json = safe_final if isinstance(safe_final, dict) else {}
 
     if row.workflow_status in (*_TERMINAL_WORKFLOW_STATUSES, WorkflowStatus.FAILED):
         row.completed_at = _now_utc()
@@ -416,7 +774,11 @@ def _record_workflow_completion_memory(
             ),
         )
     except (MemoryValidationError, Exception) as exc:
-        logger.debug("Skipped workflow completion memory capture: %s", exc)
+        logger.debug(
+            "Skipped workflow completion memory capture (%s): %s",
+            type(exc).__name__,
+            redact_sensitive_text(str(exc)),
+        )
 
 
 def start_workflow(
@@ -442,16 +804,21 @@ def start_workflow(
 
     granted_perms = list(dict.fromkeys(payload.granted_permissions))
     overrides_dump = [ov.model_dump(mode="json") for ov in payload.task_overrides]
+    workflow_id = uuid.uuid4()
+    encrypted_overrides = _encrypt_task_overrides(workflow_id, overrides_dump)
+    redacted_overrides = _redact_task_overrides_list(overrides_dump)
+    orchestrator = _build_orchestrator(db, services=services)
 
     workflow = WorkflowRun(
-        id=uuid.uuid4(),
+        id=workflow_id,
         owner_id=owner_id,
         original_goal=normalized_goal,
         constraints=payload.constraints,
         preferred_tech_stack=payload.preferred_tech_stack,
         max_tasks=payload.max_tasks,
         granted_permissions_json=granted_perms,
-        task_overrides_json=overrides_dump,
+        task_overrides_json=redacted_overrides,
+        encrypted_task_overrides=encrypted_overrides,
         current_stage="INPUT_VALIDATION",
         workflow_status=WorkflowStatus.PENDING,
         human_approval_required=True,
@@ -477,7 +844,9 @@ def start_workflow(
         "max_tasks": payload.max_tasks,
         "project_id": str(payload.project_id) if payload.project_id else None,
         "use_rag": payload.use_rag,
+        "use_web_search": payload.use_web_search,
         "save_workflow_memory": payload.save_workflow_memory,
+        "tool_requests": [req.model_dump(mode="json") for req in payload.tool_requests],
         "granted_permissions": granted_perms,
         "task_overrides": overrides_dump,
         "retry_count": 0,
@@ -489,12 +858,17 @@ def start_workflow(
         "errors": [],
     }
 
-    orchestrator = _build_orchestrator(db, services=services)
     try:
         final_state = orchestrator.start(initial_state)
         refreshed_row = _get_owned_workflow_or_raise(db, workflow.id, owner_id)
         _sync_workflow_from_state(refreshed_row, final_state)
         db.commit()
+    except WorkflowEncryptionKeyError as exc:
+        db.rollback()
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowSecretIntegrityError as exc:
+        db.rollback()
+        raise WorkflowIntegrityError(str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
         logger.warning("Failed to persist workflow state %s: %s", workflow.id, type(exc).__name__)
@@ -570,40 +944,106 @@ def approve_workflow(
     payload: WorkflowApproveRequest | None = None,
     services: Any | None = None,
 ) -> WorkflowRunRead:
-    """Approve & revalidate the paused draft plan, creating Project + Tasks without running execution yet."""
+    """Approve a paused workflow (either restricted external tools OR draft execution plan)."""
     row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
-    if row.workflow_status != WorkflowStatus.AWAITING_APPROVAL or row.planning_session_id is None:
+    if row.workflow_status != WorkflowStatus.AWAITING_APPROVAL:
         raise ConflictError(
             f"Workflow '{workflow_id}' cannot be approved in status '{row.workflow_status.value}'."
         )
 
-    plan_approve_payload = (
-        PlanApproveRequest(
-            project_name=payload.project_name,
-            project_description=payload.project_description,
-            tasks=payload.tasks,
+    # Phase 9: If paused at TOOL_APPROVAL (before Research/Planner), bind hash & resume tool execution!
+    if row.current_stage == "TOOL_APPROVAL":
+        orchestrator = _build_orchestrator(db, services=services)
+        try:
+            snap = (
+                orchestrator._graph.get_state(orchestrator._thread_config(str(workflow_id)))
+                if hasattr(orchestrator, "_graph")
+                else None
+            )
+            pending_items = list((getattr(snap, "values", None) or {}).get("pending_tool_executions") or [])
+            row.tool_approval_hash = _compute_tool_approval_hash(
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                granted_permissions=list(row.granted_permissions_json or []),
+                pending_items=pending_items,
+            )
+            db.commit()
+            final_state = orchestrator.resume_from_approval(
+                str(workflow_id),
+                decision="approved",
+            )
+            row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+            _sync_workflow_from_state(row, final_state)
+            db.commit()
+        except WorkflowEncryptionKeyError as exc:
+            db.rollback()
+            raise WorkflowSecurityConfigurationError(str(exc)) from exc
+        except WorkflowSecretIntegrityError as exc:
+            db.rollback()
+            raise WorkflowIntegrityError(str(exc)) from exc
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.warning("Failed approving workflow tool gate %s: %s", workflow_id, type(exc).__name__)
+            raise ServiceDatabaseError("Unable to approve workflow tool execution.") from exc
+        return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
+
+    if row.planning_session_id is None:
+        raise ConflictError(
+            f"Workflow '{workflow_id}' cannot be approved without a draft planning session."
         )
-        if payload
-        else None
-    )
-    approved_res = planner_service.approve_planning_session(
-        db,
-        row.planning_session_id,
-        owner_id=owner_id,
-        payload=plan_approve_payload,
-    )
+
+    existing_plan = db.get(PlanningSession, row.planning_session_id)
+    if (
+        row.approved_project_id is not None
+        and existing_plan is not None
+        and existing_plan.status.value == "APPROVED"
+    ):
+        approved_project_id = row.approved_project_id
+        project_name = str((row.plan_summary_json or {}).get("project_name") or existing_plan.plan_title)
+        plan_title = str((row.plan_summary_json or {}).get("plan_title") or existing_plan.plan_title)
+        task_count = int((row.plan_summary_json or {}).get("task_count") or 0)
+        plan_status_val = existing_plan.status.value
+    else:
+        plan_approve_payload = (
+            PlanApproveRequest(
+                project_name=payload.project_name,
+                project_description=payload.project_description,
+                tasks=payload.tasks,
+            )
+            if payload
+            else None
+        )
+        approved_res = planner_service.approve_planning_session(
+            db,
+            row.planning_session_id,
+            owner_id=owner_id,
+            payload=plan_approve_payload,
+        )
+        approved_project_id = approved_res.project_id
+        project_name = approved_res.project_name
+        plan_title = approved_res.plan.plan_title
+        task_count = approved_res.created_task_count
+        plan_status_val = approved_res.plan.status.value
 
     row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+    current_overrides = _decrypt_task_overrides(row)
     row.workflow_status = WorkflowStatus.APPROVED
     row.approval_decision = "APPROVED"
     row.human_approval_required = False
-    row.approved_project_id = approved_res.project_id
+    row.approved_project_id = approved_project_id
+    row.approved_spec_hash = _compute_workflow_spec_hash(
+        workflow_id=row.id,
+        owner_id=owner_id,
+        planning_session_id=row.planning_session_id,
+        granted_permissions=list(row.granted_permissions_json or []),
+        task_overrides=current_overrides,
+    )
     row.plan_summary_json = {
         **(row.plan_summary_json or {}),
-        "status": approved_res.plan.status.value,
-        "approved_project_id": str(approved_res.project_id),
-        "project_name": approved_res.project_name,
-        "task_count": approved_res.created_task_count,
+        "status": plan_status_val,
+        "approved_project_id": str(approved_project_id),
+        "project_name": project_name,
+        "task_count": task_count,
     }
     now_iso = _now_utc().isoformat()
     row.stage_history_json = [
@@ -611,7 +1051,7 @@ def approve_workflow(
         {
             "stage": "HUMAN_APPROVAL",
             "status": "APPROVED",
-            "message": f"Approved plan and created project '{approved_res.project_name}' ({approved_res.created_task_count} tasks).",
+            "message": f"Approved plan '{plan_title}' ({task_count} tasks) with cryptographic override binding.",
             "timestamp": now_iso,
         },
     ]
@@ -620,7 +1060,7 @@ def approve_workflow(
         {
             "stage": "HUMAN_APPROVAL",
             "role": "approval",
-            "content": f"User approved plan '{approved_res.plan.plan_title}'. Ready to resume execution.",
+            "content": f"User approved workflow '{plan_title}'. Ready to resume execution.",
             "timestamp": now_iso,
         },
     ]
@@ -718,28 +1158,88 @@ def resume_workflow(
                 "Linked planning session is not APPROVED; execution is forbidden."
             )
 
-    overrides_dump = (
+    stored_overrides = _decrypt_task_overrides(row)
+    incoming_overrides = (
         [ov.model_dump(mode="json") for ov in payload.task_overrides]
         if payload and payload.task_overrides is not None
         else None
     )
-    if overrides_dump is not None:
-        row.task_overrides_json = overrides_dump
-        db.commit()
+    effective_overrides = (
+        incoming_overrides if incoming_overrides is not None else stored_overrides
+    )
 
     orchestrator = _build_orchestrator(db, services=services)
 
     if row.workflow_status == WorkflowStatus.APPROVED:
-        try:
-            final_state = orchestrator.resume_from_approval(
-                str(workflow_id),
-                decision="approved",
-                task_overrides=overrides_dump,
+        if row.approval_decision != "APPROVED" or not row.approved_spec_hash:
+            raise ConflictError(
+                "Workflow is missing a valid human approval binding and must be re-approved."
             )
+        expected_hash = _compute_workflow_spec_hash(
+            workflow_id=row.id,
+            owner_id=owner_id,
+            planning_session_id=row.planning_session_id,
+            granted_permissions=list(row.granted_permissions_json or []),
+            task_overrides=effective_overrides,
+        )
+        if not hmac.compare_digest(row.approved_spec_hash, expected_hash):
+            # Overrides changed tool, permission level, or arguments after approval -> invalidate!
+            now_iso = _now_utc().isoformat()
+            row.workflow_status = WorkflowStatus.AWAITING_APPROVAL
+            row.human_approval_required = True
+            row.approval_decision = None
+            row.approved_spec_hash = None
+            row.current_stage = "HUMAN_APPROVAL"
+            row.encrypted_task_overrides = _encrypt_task_overrides(row.id, effective_overrides)
+            row.task_overrides_json = _redact_task_overrides_list(effective_overrides)
+            row.stage_history_json = [
+                *(row.stage_history_json or []),
+                {
+                    "stage": "HUMAN_APPROVAL",
+                    "status": "REAPPROVAL_REQUIRED",
+                    "message": "Workflow overrides changed after approval; fresh owner approval is required.",
+                    "timestamp": now_iso,
+                },
+            ]
+            row.messages_json = [
+                *(row.messages_json or []),
+                {
+                    "stage": "HUMAN_APPROVAL",
+                    "role": "approval",
+                    "content": "Previous approval invalidated due to changed task overrides. Re-approve before resuming.",
+                    "timestamp": now_iso,
+                },
+            ]
+            try:
+                db.commit()
+            except SQLAlchemyError as exc:
+                db.rollback()
+                logger.warning("Failed invalidating workflow approval %s: %s", workflow_id, type(exc).__name__)
+                raise ServiceDatabaseError("Unable to update workflow approval state.") from exc
+            return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
+
+        try:
+            if row.execution_session_id is not None:
+                final_state = orchestrator.retry_execution(
+                    str(workflow_id),
+                    task_overrides=effective_overrides,
+                )
+            else:
+                final_state = orchestrator.resume_from_approval(
+                    str(workflow_id),
+                    decision="approved",
+                    task_overrides=effective_overrides,
+                )
             row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
             _sync_workflow_from_state(row, final_state)
             db.commit()
             _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
+        except WorkflowEncryptionKeyError as exc:
+            db.rollback()
+            raise WorkflowSecurityConfigurationError(str(exc)) from exc
+        except WorkflowSecretIntegrityError as exc:
+            db.rollback()
+            raise WorkflowIntegrityError(str(exc)) from exc
         except SQLAlchemyError as exc:
             db.rollback()
             logger.warning("Failed to resume workflow %s: %s", workflow_id, type(exc).__name__)
@@ -751,15 +1251,66 @@ def resume_workflow(
             raise ConflictError(
                 f"Maximum workflow execution retries exceeded ({row.retry_count}/{row.max_retries})."
             )
+        override_hash = _compute_workflow_spec_hash(
+            workflow_id=row.id,
+            owner_id=owner_id,
+            planning_session_id=row.planning_session_id,
+            granted_permissions=list(row.granted_permissions_json or []),
+            task_overrides=effective_overrides,
+        )
+        hash_matches = bool(
+            row.approved_spec_hash and hmac.compare_digest(row.approved_spec_hash, override_hash)
+        )
+        requires_restricted = _workflow_overrides_require_restricted_approval(
+            effective_overrides, owner_id=owner_id
+        )
+        if not hash_matches and requires_restricted:
+            # Escalating or altering restricted WRITE/DESTRUCTIVE overrides after failure requires fresh approval
+            now_iso = _now_utc().isoformat()
+            row.workflow_status = WorkflowStatus.AWAITING_APPROVAL
+            row.human_approval_required = True
+            row.approval_decision = None
+            row.approved_spec_hash = None
+            row.current_stage = "HUMAN_APPROVAL"
+            row.encrypted_task_overrides = _encrypt_task_overrides(row.id, effective_overrides)
+            row.task_overrides_json = _redact_task_overrides_list(effective_overrides)
+            row.stage_history_json = [
+                *(row.stage_history_json or []),
+                {
+                    "stage": "HUMAN_APPROVAL",
+                    "status": "REAPPROVAL_REQUIRED",
+                    "message": "Restricted overrides introduced during workflow retry require fresh human approval.",
+                    "timestamp": now_iso,
+                },
+            ]
+            try:
+                db.commit()
+            except SQLAlchemyError as exc:
+                db.rollback()
+                logger.warning("Failed requiring workflow reapproval %s: %s", workflow_id, type(exc).__name__)
+                raise ServiceDatabaseError("Unable to persist workflow re-approval state.") from exc
+            return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
+
+        if incoming_overrides is not None:
+            row.encrypted_task_overrides = _encrypt_task_overrides(row.id, effective_overrides)
+            row.task_overrides_json = _redact_task_overrides_list(effective_overrides)
+            db.commit()
+
         try:
             final_state = orchestrator.retry_execution(
                 str(workflow_id),
-                task_overrides=overrides_dump,
+                task_overrides=effective_overrides,
             )
             row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
             _sync_workflow_from_state(row, final_state)
             db.commit()
             _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
+        except WorkflowEncryptionKeyError as exc:
+            db.rollback()
+            raise WorkflowSecurityConfigurationError(str(exc)) from exc
+        except WorkflowSecretIntegrityError as exc:
+            db.rollback()
+            raise WorkflowIntegrityError(str(exc)) from exc
         except SQLAlchemyError as exc:
             db.rollback()
             logger.warning("Failed to retry workflow %s: %s", workflow_id, type(exc).__name__)

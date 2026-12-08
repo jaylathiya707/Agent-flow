@@ -273,3 +273,20 @@ Retrieve grounded knowledge chunks, verified source citations, and long-term mem
 
 ### `POST /api/memory/memories`, `GET /api/memory/memories`, `PATCH /api/memory/memories/{memory_id}`, `DELETE /api/memory/memories/{memory_id}`, `POST /api/memory/memories/search`
 Full secret-guarded CRUD and search for `USER`, `PROJECT`, and `WORKFLOW` long-term memories with strict owner and project isolation.
+
+## External Tool Integration Framework Endpoints (Phase 9, Authenticated)
+
+### `GET /api/tools` & `GET /api/tools/{tool_id}`
+Discover available external and built-in tools (`web_search`, `http_api_get`, `http_api_post`, `csv_analyze`, `data_filter`, `python_calculate`, `json_process`, `workspace_read_file`, `workspace_write_file`) with JSON input/output schemas, permission level (`READ`/`WRITE`/`DESTRUCTIVE`), timeout/retry policies, and non-secret configuration readiness (`404` if missing).
+
+### `PATCH /api/tools/{tool_id}/status`
+Enable or disable a registered tool strictly for the authenticated user (`{enabled: bool}`).
+
+### `POST /api/tools/execute`
+Validate permissions, idempotency keys, and Pydantic arguments; immediately run `READ` tools with bounded retries/backoff, or queue `WRITE`/`DESTRUCTIVE` tools in `AWAITING_APPROVAL` until explicit human owner approval (`422` schema/SSRF validation errors, `403` missing permission, `409` disabled/unconfigured).
+
+### `GET /api/tools/executions/history` & `GET /api/tools/executions/{execution_id}`
+Paginated audit history and single-record inspection with sensitive keys/tokens recursively redacted (`403` wrong owner, `404` missing).
+
+### `POST /api/tools/executions/{execution_id}/approve`, `/reject`, `/cancel`
+Approve and execute or reject restricted `AWAITING_APPROVAL` tool invocations as the owning user, or cancel eligible non-terminal executions (`403`/`404`/`409`).

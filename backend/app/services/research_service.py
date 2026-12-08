@@ -27,6 +27,7 @@ from app.core.config import get_settings  # noqa: E402
 from app.models.enums import ResearchValidationStatus  # noqa: E402
 from app.models.research import ResearchReport  # noqa: E402
 from app.schemas.memory import RAGRetrieveRequest  # noqa: E402
+from app.schemas.tools import ExternalToolExecuteRequest  # noqa: E402
 from app.schemas.research import (  # noqa: E402
     ResearchGenerateRequest,
     ResearchHistoryResponse,
@@ -38,7 +39,7 @@ from app.services.exceptions import (  # noqa: E402
     ResourceNotFoundError,
     ServiceDatabaseError,
 )
-from app.services import memory_service  # noqa: E402
+from app.services import memory_service, tool_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,38 @@ def generate_and_save_research(
         formatted = format_rag_context_prompt(packet)
         rag_context_text = formatted or None
 
+    live_search_text: str | None = None
+    if payload.use_web_search:
+        try:
+            tool_exec = tool_service.request_tool_execution(
+                db,
+                owner_id=owner_id,
+                payload=ExternalToolExecuteRequest(
+                    tool_id="web_search",
+                    arguments={"query": payload.goal[:400], "max_results": 5},
+                    granted_permissions=["READ"],
+                    project_id=payload.project_id,
+                    requested_by_agent="research",
+                ),
+            )
+            results = (tool_exec.output or {}).get("results") or []
+            if tool_exec.status.value == "SUCCEEDED" and results:
+                lines = [
+                    f"- [{hit.get('title', 'Result')}]({hit.get('url', '')}): {hit.get('snippet', '')}"
+                    for hit in results[:5]
+                    if isinstance(hit, dict) and hit.get("url")
+                ]
+                if lines:
+                    live_search_text = "\n".join(lines)
+        except Exception as exc:
+            from ai_engine.tools import redact_sensitive_text
+
+            logger.info(
+                "Research Agent web_search unavailable/skipped (%s): %s",
+                type(exc).__name__,
+                redact_sensitive_text(str(exc)),
+            )
+
     research_agent = agent or _build_default_research_agent()
     result = research_agent.generate_research(
         payload.goal,
@@ -177,6 +210,7 @@ def generate_and_save_research(
         preferred_tech_stack=payload.preferred_tech_stack,
         timeout_seconds=settings.llm_timeout_seconds,
         rag_context=rag_context_text,
+        live_search_context=live_search_text,
     )
     report_data = result.report
 

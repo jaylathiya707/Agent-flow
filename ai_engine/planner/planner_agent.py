@@ -84,6 +84,7 @@ class PlannerAgent:
         fallback_reason: str | None,
         research_context: ResearchContextInput | None = None,
         rag_context: str | None = None,
+        tool_context: str | None = None,
     ) -> PlannerGenerationResult:
         milestones, tasks = self._task_decomposer.decompose(
             analysis,
@@ -113,6 +114,10 @@ class PlannerAgent:
             plan_summary += " Grounded with retrieved workspace knowledge/memory."
             assumptions.append(
                 "Execution plan incorporates retrieved workspace knowledge base and long-term memory context."
+            )
+        if tool_context and tool_context.strip():
+            assumptions.append(
+                "Planner factored enabled external/safe tool capabilities and prior tool results."
             )
 
         candidate = GeneratedPlanData(
@@ -156,6 +161,7 @@ class PlannerAgent:
         timeout_seconds: float = 20.0,
         research_context: ResearchContextInput | dict[str, Any] | None = None,
         rag_context: str | None = None,
+        tool_context: str | None = None,
     ) -> PlannerGenerationResult:
         """Generate and validate a complete execution plan from a user goal."""
         if max_tasks < 1 or max_tasks > max_tasks_limit:
@@ -201,6 +207,8 @@ class PlannerAgent:
                 )
             if rag_context and rag_context.strip():
                 prompt += f"\nWorkspace Knowledge & Memory Context:\n{rag_context.strip()}\n"
+            if tool_context and tool_context.strip():
+                prompt += f"\nAvailable External Tools & Tool Outputs:\n{tool_context.strip()}\n"
             try:
                 raw_llm_plan = self._llm_provider.generate_structured_plan(
                     prompt,
@@ -242,6 +250,7 @@ class PlannerAgent:
             fallback_reason=fallback_reason,
             research_context=parsed_research,
             rag_context=rag_context,
+            tool_context=tool_context,
         )
 
     def validate_proposed_plan(

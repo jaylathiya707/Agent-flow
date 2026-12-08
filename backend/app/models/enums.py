@@ -94,6 +94,18 @@ class MemoryScope(str, Enum):
     WORKFLOW = "WORKFLOW"
 
 
+class ExternalToolExecutionStatus(str, Enum):
+    """Lifecycle status of a Phase 9 ExternalToolExecution request."""
+
+    PENDING = "PENDING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,
