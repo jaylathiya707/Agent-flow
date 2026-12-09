@@ -22,13 +22,18 @@ Planned for subsequent phases (intentionally unimplemented):
 
 from app.db.base import Base
 from app.models.enums import (
+    ApprovalAuditEventType,
+    ApprovalEntityType,
+    ApprovalStatus,
     DocumentStatus,
     ExecutionStatus,
     ExternalToolExecutionStatus,
+    GovernanceNotificationType,
     MemoryScope,
     PlanStatus,
     PlanValidationStatus,
     ResearchValidationStatus,
+    RiskLevel,
     TaskPriority,
     TaskStatus,
     WorkflowStatus,
@@ -38,6 +43,12 @@ from app.models.execution import (
     ExecutionSession,
     ExecutionTaskAttempt,
     ToolExecutionRecord,
+)
+from app.models.governance import (
+    ApprovalAuditLog,
+    ApprovalPolicy,
+    ApprovalRequest,
+    GovernanceNotification,
 )
 from app.models.memory import AgentMemory, DocumentChunk, KnowledgeDocument
 from app.models.tools import ExternalToolConfig, ExternalToolExecution
@@ -69,6 +80,12 @@ PLANNED_MODELS: tuple[str, ...] = (
 
 __all__ = [
     "AgentMemory",
+    "ApprovalAuditEventType",
+    "ApprovalAuditLog",
+    "ApprovalEntityType",
+    "ApprovalPolicy",
+    "ApprovalRequest",
+    "ApprovalStatus",
     "Base",
     "DocumentChunk",
     "DocumentStatus",
@@ -79,6 +96,8 @@ __all__ = [
     "ExternalToolConfig",
     "ExternalToolExecution",
     "ExternalToolExecutionStatus",
+    "GovernanceNotification",
+    "GovernanceNotificationType",
     "KnowledgeDocument",
     "MemoryScope",
     "PLANNED_MODELS",
@@ -92,6 +111,7 @@ __all__ = [
     "RefreshSession",
     "ResearchReport",
     "ResearchValidationStatus",
+    "RiskLevel",
     "Task",
     "TaskPriority",
     "TaskStatus",

@@ -1,6 +1,6 @@
 """Persistence, ownership, HITL approval, resume, retry, and cancel services for Phase 7 LangGraph Orchestration."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 import logging
 from pathlib import Path
@@ -8,7 +8,7 @@ import sys
 from typing import Any
 import uuid
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -33,7 +33,12 @@ from ai_engine.orchestration.secret_crypto import (  # noqa: E402
 from ai_engine.tools import redact_sensitive_data, redact_sensitive_text  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 from app.db.session import get_session_factory  # noqa: E402
-from app.models.enums import MemoryScope, WorkflowStatus  # noqa: E402
+from app.models.enums import (  # noqa: E402
+    ApprovalEntityType,
+    ApprovalStatus,
+    MemoryScope,
+    WorkflowStatus,
+)
 from app.models.execution import ExecutionSession  # noqa: E402
 from app.models.planner import PlanningSession  # noqa: E402
 from app.models.workflow import WorkflowCheckpoint, WorkflowRun  # noqa: E402
@@ -68,6 +73,7 @@ from app.services import (  # noqa: E402
     research_service,
     tool_service,
 )
+from app.services.approval_service import ApprovalService  # noqa: E402
 from app.services.memory_service import MemoryValidationError  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
@@ -111,6 +117,249 @@ def _as_utc(dt: datetime | None) -> datetime | None:
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+DEFAULT_WORKFLOW_CLAIM_LEASE_SECONDS = 300
+
+
+def _inspect_checkpoint_advancement(
+    orchestrator: Any, workflow_id: uuid.UUID
+) -> tuple[bool, dict[str, Any]]:
+    """Inspect persisted LangGraph checkpoint state without re-executing nodes."""
+    try:
+        snap = (
+            orchestrator._graph.get_state(orchestrator._thread_config(str(workflow_id)))
+            if hasattr(orchestrator, "_graph")
+            else None
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowSecretIntegrityError as exc:
+        raise WorkflowIntegrityError(str(exc)) from exc
+    snap_vals = dict(getattr(snap, "values", None) or {})
+    snap_next = tuple(getattr(snap, "next", ()) or ())
+    cp_status = str(snap_vals.get("workflow_status") or "").upper()
+    advanced = (
+        (not snap_next and cp_status in ("COMPLETED", "FAILED", "REJECTED", "CANCELLED"))
+        or (
+            snap_vals.get("current_stage") == "HUMAN_APPROVAL"
+            and snap_vals.get("tool_execution_status") == "COMPLETED"
+            and cp_status == "AWAITING_APPROVAL"
+        )
+    )
+    return advanced, snap_vals
+
+
+def _fence_and_release_workflow_claim(
+    db: Session,
+    *,
+    workflow_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    claim_id: str,
+) -> WorkflowRun:
+    """Verify active fencing claim_id on WorkflowRun and clear lease columns before final sync."""
+    fence_result = db.execute(
+        update(WorkflowRun)
+        .where(
+            WorkflowRun.id == workflow_id,
+            WorkflowRun.owner_id == owner_id,
+            WorkflowRun.workflow_status == WorkflowStatus.RUNNING,
+            WorkflowRun.claim_id == claim_id,
+        )
+        .values(
+            claim_id=None,
+            claim_acquired_at=None,
+            claim_expires_at=None,
+            updated_at=_now_utc(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if fence_result.rowcount != 1:
+        db.rollback()
+        raise ConflictError(
+            f"Workflow '{workflow_id}' execution claim lease was lost or superseded."
+        )
+    fenced_row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+    db.refresh(fenced_row)
+    return fenced_row
+
+
+def _handle_post_claim_execution_exception(
+    db: Session,
+    *,
+    workflow_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    active_claim_id: str,
+    orchestrator: Any,
+    failure_prefix: str,
+    exc: Exception,
+) -> None:
+    """Handle exception after claim commit: fail closed if checkpoint un-advanced, else yield lease for sync recovery."""
+    db.rollback()
+    checkpoint_advanced = False
+    if not isinstance(exc, (WorkflowEncryptionKeyError, WorkflowSecretIntegrityError)):
+        try:
+            checkpoint_advanced, _ = _inspect_checkpoint_advancement(orchestrator, workflow_id)
+        except Exception:
+            checkpoint_advanced = False
+
+    now_utc = _now_utc()
+    if checkpoint_advanced:
+        try:
+            db.execute(
+                update(WorkflowRun)
+                .where(
+                    WorkflowRun.id == workflow_id,
+                    WorkflowRun.owner_id == owner_id,
+                    WorkflowRun.workflow_status == WorkflowStatus.RUNNING,
+                    WorkflowRun.claim_id == active_claim_id,
+                )
+                .values(claim_expires_at=now_utc, updated_at=now_utc)
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+    else:
+        try:
+            fail_row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+            if (
+                fail_row.workflow_status == WorkflowStatus.RUNNING
+                and fail_row.claim_id == active_claim_id
+            ):
+                fail_row.workflow_status = WorkflowStatus.FAILED
+                fail_row.claim_id = None
+                fail_row.claim_acquired_at = None
+                fail_row.claim_expires_at = None
+                fail_row.approved_spec_hash = None
+                fail_row.approval_decision = None
+                fail_row.tool_approval_hash = None
+                fail_row.completed_at = now_utc
+                fail_row.errors_json = [
+                    *(fail_row.errors_json or []),
+                    f"{failure_prefix}: {redact_sensitive_text(str(exc))}",
+                ]
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+
+    if isinstance(exc, WorkflowEncryptionKeyError):
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    if isinstance(exc, WorkflowSecretIntegrityError):
+        raise WorkflowIntegrityError(str(exc)) from exc
+    if isinstance(exc, SQLAlchemyError):
+        logger.warning("Database error during workflow '%s' recovery/execution: %s", workflow_id, type(exc).__name__)
+        raise ServiceDatabaseError("Unable to persist workflow execution state.") from exc
+    raise exc
+
+
+def _recover_stale_running_workflow(
+    db: Session,
+    *,
+    row: WorkflowRun,
+    owner_id: uuid.UUID,
+    orchestrator: Any,
+    lease_seconds: int = DEFAULT_WORKFLOW_CLAIM_LEASE_SECONDS,
+) -> WorkflowRunRead:
+    """Acquire an atomic recovery lease for RUNNING workflows and reconcile without re-running protected nodes."""
+    now_utc = _now_utc()
+    lease_exp = _as_utc(row.claim_expires_at)
+    if lease_exp is not None and now_utc < lease_exp:
+        raise ConflictError(
+            f"Workflow '{row.id}' is currently running under an active claim lease (expires at {lease_exp.isoformat()})."
+        )
+
+    recovery_claim_id = uuid.uuid4().hex
+    recovery_expires_at = now_utc + timedelta(seconds=lease_seconds)
+    try:
+        cas_res = db.execute(
+            update(WorkflowRun)
+            .where(
+                WorkflowRun.id == row.id,
+                WorkflowRun.owner_id == owner_id,
+                WorkflowRun.workflow_status == WorkflowStatus.RUNNING,
+                or_(
+                    WorkflowRun.claim_expires_at.is_(None),
+                    WorkflowRun.claim_expires_at <= now_utc,
+                ),
+            )
+            .values(
+                claim_id=recovery_claim_id,
+                claim_acquired_at=now_utc,
+                claim_expires_at=recovery_expires_at,
+                updated_at=now_utc,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cas_res.rowcount != 1:
+            db.rollback()
+            raise ConflictError(
+                f"Workflow '{row.id}' recovery lease could not be acquired concurrently."
+            )
+        db.commit()
+        db.refresh(row)
+    except ConflictError:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("Failed acquiring recovery lease for workflow %s: %s", row.id, type(exc).__name__)
+        raise ServiceDatabaseError("Unable to acquire workflow recovery lease.") from exc
+
+    advanced, snap_vals = _inspect_checkpoint_advancement(orchestrator, row.id)
+    if advanced:
+        final_state = orchestrator._normalize_result(str(row.id), snap_vals)
+        try:
+            fenced_row = _fence_and_release_workflow_claim(
+                db,
+                workflow_id=row.id,
+                owner_id=owner_id,
+                claim_id=recovery_claim_id,
+            )
+            _sync_workflow_from_state(fenced_row, final_state)
+            _sync_workflow_gate_approval_request(
+                db,
+                row=fenced_row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
+            db.commit()
+        except ConflictError:
+            raise
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.warning("Failed reconciling checkpoint for workflow %s: %s", row.id, type(exc).__name__)
+            raise ServiceDatabaseError("Unable to reconcile workflow checkpoint state.") from exc
+        _record_workflow_completion_memory(db, owner_id=owner_id, row=fenced_row, state=final_state)
+        return _serialize_workflow(_get_owned_workflow_or_raise(db, row.id, owner_id))
+
+    # Checkpoint did NOT advance: never blindly rerun protected node with a consumed approval!
+    try:
+        fenced_row = _fence_and_release_workflow_claim(
+            db,
+            workflow_id=row.id,
+            owner_id=owner_id,
+            claim_id=recovery_claim_id,
+        )
+        fenced_row.workflow_status = WorkflowStatus.FAILED
+        fenced_row.approved_spec_hash = None
+        fenced_row.approval_decision = None
+        fenced_row.tool_approval_hash = None
+        fenced_row.completed_at = _now_utc()
+        fenced_row.errors_json = [
+            *(fenced_row.errors_json or []),
+            "Abandoned workflow claim recovered after lease expiry; checkpoint did not advance. Consumed approval cannot be replayed and a new approval is required.",
+        ]
+        db.commit()
+    except ConflictError:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("Failed failing closed abandoned claim for workflow %s: %s", row.id, type(exc).__name__)
+        raise ServiceDatabaseError("Unable to finalize abandoned workflow recovery state.") from exc
+
+    raise ConflictError(
+        f"Workflow '{row.id}' abandoned claim recovered to FAILED after lease expiry; checkpoint did not advance and consumed approval cannot be replayed."
+    )
 
 
 def _require_workflow_encryption_key() -> str:
@@ -330,6 +579,31 @@ class _BackendOrchestrationServiceAdapter:
                 raise WorkflowIntegrityError(
                     "Workflow external tool approval hash mismatch; execution blocked."
                 )
+            tool_req = ApprovalService.find_latest_request_for_entity(
+                self._db,
+                owner_id=owner_uuid,
+                entity_type=ApprovalEntityType.WORKFLOW_TOOL,
+                entity_id=wf_uuid,
+            )
+            if tool_req is None:
+                raise WorkflowIntegrityError(
+                    "Missing canonical workflow tool approval request."
+                )
+            if wf_row.workflow_status != WorkflowStatus.RUNNING:
+                raise WorkflowIntegrityError(
+                    "Restricted workflow external tool execution requires a claimed RUNNING workflow."
+                )
+            lease_exp = _as_utc(wf_row.claim_expires_at)
+            if not wf_row.claim_id or lease_exp is None or _now_utc() >= lease_exp:
+                raise WorkflowIntegrityError(
+                    "Workflow external tool execution claim lease is missing or expired."
+                )
+            ApprovalService.verify_active_workflow_claim(
+                self._db,
+                request_id=tool_req.id,
+                owner_id=owner_uuid,
+                expected_action_spec_hash=expected_tool_hash,
+            )
             verified_tool_approval = True
 
         results: list[dict[str, Any]] = []
@@ -482,11 +756,10 @@ class _BackendOrchestrationServiceAdapter:
             return False
         wf_row = _get_owned_workflow_or_raise(self._db, uuid.UUID(workflow_id), owner_uuid)
         if wf_row.workflow_status not in (
-            WorkflowStatus.APPROVED,
             WorkflowStatus.RUNNING,
             WorkflowStatus.FAILED,
         ):
-            raise WorkflowIntegrityError("Workflow is not in an executable approved state.")
+            raise WorkflowIntegrityError("Workflow is not in an active claimed RUNNING or retryable FAILED state.")
 
         is_restricted = _workflow_overrides_require_restricted_approval(
             raw_overrides, owner_id=owner_uuid
@@ -500,6 +773,35 @@ class _BackendOrchestrationServiceAdapter:
                 task_overrides=raw_overrides,
             )
             if hmac.compare_digest(wf_row.approved_spec_hash, expected_hash):
+                plan_req = ApprovalService.find_latest_request_for_entity(
+                    self._db,
+                    owner_id=owner_uuid,
+                    entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+                    entity_id=wf_row.id,
+                )
+                if wf_row.workflow_status == WorkflowStatus.RUNNING:
+                    lease_exp = _as_utc(wf_row.claim_expires_at)
+                    if not wf_row.claim_id or lease_exp is None or _now_utc() >= lease_exp:
+                        raise WorkflowIntegrityError(
+                            "Workflow execution claim lease is missing or expired."
+                        )
+                    if plan_req is None:
+                        raise WorkflowIntegrityError(
+                            "Missing canonical workflow plan approval request for active workflow execution."
+                        )
+                    ApprovalService.verify_active_workflow_claim(
+                        self._db,
+                        request_id=plan_req.id,
+                        owner_id=owner_uuid,
+                        expected_action_spec_hash=expected_hash,
+                    )
+                elif plan_req is not None:
+                    ApprovalService.verify_active_workflow_claim(
+                        self._db,
+                        request_id=plan_req.id,
+                        owner_id=owner_uuid,
+                        expected_action_spec_hash=expected_hash,
+                    )
                 return bool(caller_approved)
             if is_restricted or wf_row.workflow_status in (
                 WorkflowStatus.APPROVED,
@@ -781,6 +1083,95 @@ def _record_workflow_completion_memory(
         )
 
 
+def _extract_pending_tool_items(orchestrator: Any, workflow_id: uuid.UUID) -> list[dict[str, Any]]:
+    snap = (
+        orchestrator._graph.get_state(orchestrator._thread_config(str(workflow_id)))
+        if hasattr(orchestrator, "_graph")
+        else None
+    )
+    return list((getattr(snap, "values", None) or {}).get("pending_tool_executions") or [])
+
+
+def _sync_workflow_gate_approval_request(
+    db: Session,
+    *,
+    row: WorkflowRun,
+    orchestrator: Any,
+    commit: bool = False,
+) -> None:
+    """Create or reuse canonical ApprovalRequest matching active LangGraph interrupt gate."""
+    if row.workflow_status != WorkflowStatus.AWAITING_APPROVAL:
+        return
+
+    if row.current_stage == "TOOL_APPROVAL":
+        pending_items = _extract_pending_tool_items(orchestrator, row.id)
+        tool_hash = _compute_tool_approval_hash(
+            workflow_id=row.id,
+            owner_id=row.owner_id,
+            granted_permissions=list(row.granted_permissions_json or []),
+            pending_items=pending_items,
+        )
+        tool_specs = [
+            {
+                "tool_name": item.get("tool_id"),
+                "permission_level": item.get("permission_level"),
+                "requires_approval": bool(item.get("requires_approval")),
+                "tool_arguments": dict(item.get("arguments") or {}),
+            }
+            for item in pending_items
+        ]
+        ApprovalService.ensure_pending_request_for_entity(
+            db,
+            owner_id=row.owner_id,
+            entity_type=ApprovalEntityType.WORKFLOW_TOOL,
+            entity_id=row.id,
+            workflow_run_id=row.id,
+            requested_by_agent="orchestration",
+            action_spec_hash=tool_hash,
+            redacted_payload={
+                "workflow_id": str(row.id),
+                "stage": "TOOL_APPROVAL",
+                "tool_ids": [str(item.get("tool_id") or "") for item in pending_items],
+            },
+            task_specs=tool_specs,
+            granted_permissions=list(row.granted_permissions_json or []),
+            task_count=len(pending_items),
+            requires_approval_hint=True,
+            commit=commit,
+        )
+        return
+
+    current_overrides = _decrypt_task_overrides(row)
+    wf_hash = _compute_workflow_spec_hash(
+        workflow_id=row.id,
+        owner_id=row.owner_id,
+        planning_session_id=row.planning_session_id,
+        granted_permissions=list(row.granted_permissions_json or []),
+        task_overrides=current_overrides,
+    )
+    task_count = int((row.plan_summary_json or {}).get("task_count") or len(current_overrides) or 1)
+    ApprovalService.ensure_pending_request_for_entity(
+        db,
+        owner_id=row.owner_id,
+        entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+        entity_id=row.id,
+        workflow_run_id=row.id,
+        requested_by_agent="orchestration",
+        action_spec_hash=wf_hash,
+        redacted_payload={
+            "workflow_id": str(row.id),
+            "stage": row.current_stage,
+            "planning_session_id": str(row.planning_session_id) if row.planning_session_id else None,
+            "task_count": task_count,
+        },
+        task_specs=current_overrides,
+        granted_permissions=list(row.granted_permissions_json or []),
+        task_count=task_count,
+        requires_approval_hint=True,
+        commit=commit,
+    )
+
+
 def start_workflow(
     db: Session,
     *,
@@ -862,6 +1253,12 @@ def start_workflow(
         final_state = orchestrator.start(initial_state)
         refreshed_row = _get_owned_workflow_or_raise(db, workflow.id, owner_id)
         _sync_workflow_from_state(refreshed_row, final_state)
+        _sync_workflow_gate_approval_request(
+            db,
+            row=refreshed_row,
+            orchestrator=orchestrator,
+            commit=False,
+        )
         db.commit()
     except WorkflowEncryptionKeyError as exc:
         db.rollback()
@@ -943,6 +1340,7 @@ def approve_workflow(
     owner_id: uuid.UUID,
     payload: WorkflowApproveRequest | None = None,
     services: Any | None = None,
+    decision_comment: str | None = None,
 ) -> WorkflowRunRead:
     """Approve a paused workflow (either restricted external tools OR draft execution plan)."""
     row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
@@ -951,30 +1349,101 @@ def approve_workflow(
             f"Workflow '{workflow_id}' cannot be approved in status '{row.workflow_status.value}'."
         )
 
-    # Phase 9: If paused at TOOL_APPROVAL (before Research/Planner), bind hash & resume tool execution!
+    # Phase 9/10: If paused at TOOL_APPROVAL (before Research/Planner), bind hash & verify central request!
     if row.current_stage == "TOOL_APPROVAL":
         orchestrator = _build_orchestrator(db, services=services)
+        now_utc = _now_utc()
         try:
-            snap = (
-                orchestrator._graph.get_state(orchestrator._thread_config(str(workflow_id)))
-                if hasattr(orchestrator, "_graph")
-                else None
-            )
-            pending_items = list((getattr(snap, "values", None) or {}).get("pending_tool_executions") or [])
-            row.tool_approval_hash = _compute_tool_approval_hash(
+            pending_items = _extract_pending_tool_items(orchestrator, workflow_id)
+            expected_tool_hash = _compute_tool_approval_hash(
                 workflow_id=workflow_id,
                 owner_id=owner_id,
                 granted_permissions=list(row.granted_permissions_json or []),
                 pending_items=pending_items,
             )
-            db.commit()
-            final_state = orchestrator.resume_from_approval(
-                str(workflow_id),
-                decision="approved",
+            tool_req = ApprovalService.find_latest_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.WORKFLOW_TOOL,
+                entity_id=row.id,
             )
-            row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
-            _sync_workflow_from_state(row, final_state)
+            if tool_req is None:
+                tool_req = ApprovalService.ensure_pending_request_for_entity(
+                    db,
+                    owner_id=owner_id,
+                    entity_type=ApprovalEntityType.WORKFLOW_TOOL,
+                    entity_id=row.id,
+                    workflow_run_id=row.id,
+                    requested_by_agent="orchestration",
+                    action_spec_hash=expected_tool_hash,
+                    granted_permissions=list(row.granted_permissions_json or []),
+                    task_count=len(pending_items),
+                    requires_approval_hint=True,
+                    now=now_utc,
+                    commit=False,
+                )
+            elif tool_req.status == ApprovalStatus.PENDING and tool_req.expires_at is not None:
+                exp = _as_utc(tool_req.expires_at)
+                if exp is not None and now_utc >= exp:
+                    ApprovalService.expire_overdue_requests(
+                        db, owner_id=owner_id, now=now_utc, commit=True
+                    )
+                    raise ConflictError(
+                        f"Workflow '{workflow_id}' tool approval request has expired."
+                    )
+
+            if tool_req.status == ApprovalStatus.APPROVED:
+                ApprovalService.consume_approved_request(
+                    db,
+                    request_id=tool_req.id,
+                    owner_id=owner_id,
+                    expected_action_spec_hash=expected_tool_hash,
+                    now=now_utc,
+                    commit=False,
+                )
+            else:
+                ApprovalService.approve_request(
+                    db,
+                    request_id=tool_req.id,
+                    owner_id=owner_id,
+                    comment=decision_comment or "Approved workflow external tool execution gate.",
+                    expected_action_spec_hash=expected_tool_hash,
+                    mark_consumed=True,
+                    now=now_utc,
+                    commit=False,
+                )
+
+            claim_id = uuid.uuid4().hex
+            claim_expires_at = now_utc + timedelta(seconds=DEFAULT_WORKFLOW_CLAIM_LEASE_SECONDS)
+            claim_result = db.execute(
+                update(WorkflowRun)
+                .where(
+                    WorkflowRun.id == workflow_id,
+                    WorkflowRun.owner_id == owner_id,
+                    WorkflowRun.workflow_status == WorkflowStatus.AWAITING_APPROVAL,
+                    WorkflowRun.claim_id.is_(None),
+                )
+                .values(
+                    workflow_status=WorkflowStatus.RUNNING,
+                    claim_id=claim_id,
+                    claim_acquired_at=now_utc,
+                    claim_expires_at=claim_expires_at,
+                    tool_approval_hash=expected_tool_hash,
+                    approved_at=now_utc,
+                    approved_by_user_id=owner_id,
+                    updated_at=now_utc,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if claim_result.rowcount != 1:
+                db.rollback()
+                raise ConflictError(
+                    f"Workflow '{workflow_id}' was already claimed or modified concurrently."
+                )
             db.commit()
+        except (ConflictError, ForbiddenError, WorkflowIntegrityError):
+            db.rollback()
+            raise
         except WorkflowEncryptionKeyError as exc:
             db.rollback()
             raise WorkflowSecurityConfigurationError(str(exc)) from exc
@@ -983,14 +1452,70 @@ def approve_workflow(
             raise WorkflowIntegrityError(str(exc)) from exc
         except SQLAlchemyError as exc:
             db.rollback()
-            logger.warning("Failed approving workflow tool gate %s: %s", workflow_id, type(exc).__name__)
-            raise ServiceDatabaseError("Unable to approve workflow tool execution.") from exc
+            logger.warning("Failed claiming workflow tool gate %s: %s", workflow_id, type(exc).__name__)
+            raise ServiceDatabaseError("Unable to claim workflow tool approval.") from exc
+
+        try:
+            final_state = orchestrator.resume_from_approval(
+                str(workflow_id),
+                decision="approved",
+            )
+            row = _fence_and_release_workflow_claim(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                claim_id=claim_id,
+            )
+            _sync_workflow_from_state(row, final_state)
+            _sync_workflow_gate_approval_request(
+                db,
+                row=row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
+            db.commit()
+        except Exception as exc:
+            _handle_post_claim_execution_exception(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                active_claim_id=claim_id,
+                orchestrator=orchestrator,
+                failure_prefix="Workflow tool resume failed after approval consumption",
+                exc=exc,
+            )
         return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
 
     if row.planning_session_id is None:
         raise ConflictError(
             f"Workflow '{workflow_id}' cannot be approved without a draft planning session."
         )
+
+    now_utc = _now_utc()
+    wf_plan_req = ApprovalService.find_latest_request_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+        entity_id=row.id,
+    )
+    if wf_plan_req is not None:
+        if wf_plan_req.status == ApprovalStatus.PENDING and wf_plan_req.expires_at is not None:
+            exp = _as_utc(wf_plan_req.expires_at)
+            if exp is not None and now_utc >= exp:
+                ApprovalService.expire_overdue_requests(
+                    db, owner_id=owner_id, now=now_utc, commit=True
+                )
+                raise ConflictError(
+                    f"Workflow '{workflow_id}' approval request has expired."
+                )
+        elif wf_plan_req.status in (ApprovalStatus.EXPIRED, ApprovalStatus.REJECTED):
+            raise ConflictError(
+                f"Workflow '{workflow_id}' approval request is '{wf_plan_req.status.value}' and cannot approve execution."
+            )
+        elif wf_plan_req.status == ApprovalStatus.APPROVED and wf_plan_req.consumed_at is not None:
+            raise ConflictError(
+                f"Workflow '{workflow_id}' approval request has already been consumed."
+            )
 
     existing_plan = db.get(PlanningSession, row.planning_session_id)
     if (
@@ -1018,6 +1543,7 @@ def approve_workflow(
             row.planning_session_id,
             owner_id=owner_id,
             payload=plan_approve_payload,
+            commit=False,
         )
         approved_project_id = approved_res.project_id
         project_name = approved_res.project_name
@@ -1027,50 +1553,97 @@ def approve_workflow(
 
     row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
     current_overrides = _decrypt_task_overrides(row)
-    row.workflow_status = WorkflowStatus.APPROVED
-    row.approval_decision = "APPROVED"
-    row.human_approval_required = False
-    row.approved_project_id = approved_project_id
-    row.approved_spec_hash = _compute_workflow_spec_hash(
+    wf_spec_hash = _compute_workflow_spec_hash(
         workflow_id=row.id,
         owner_id=owner_id,
         planning_session_id=row.planning_session_id,
         granted_permissions=list(row.granted_permissions_json or []),
         task_overrides=current_overrides,
     )
-    row.plan_summary_json = {
-        **(row.plan_summary_json or {}),
-        "status": plan_status_val,
-        "approved_project_id": str(approved_project_id),
-        "project_name": project_name,
-        "task_count": task_count,
-    }
-    now_iso = _now_utc().isoformat()
-    row.stage_history_json = [
-        *(row.stage_history_json or []),
-        {
-            "stage": "HUMAN_APPROVAL",
-            "status": "APPROVED",
-            "message": f"Approved plan '{plan_title}' ({task_count} tasks) with cryptographic override binding.",
-            "timestamp": now_iso,
-        },
-    ]
-    row.messages_json = [
-        *(row.messages_json or []),
-        {
-            "stage": "HUMAN_APPROVAL",
-            "role": "approval",
-            "content": f"User approved workflow '{plan_title}'. Ready to resume execution.",
-            "timestamp": now_iso,
-        },
-    ]
 
     try:
+        if wf_plan_req is None:
+            wf_plan_req = ApprovalService.ensure_pending_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+                entity_id=row.id,
+                workflow_run_id=row.id,
+                requested_by_agent="orchestration",
+                action_spec_hash=wf_spec_hash,
+                task_specs=current_overrides,
+                granted_permissions=list(row.granted_permissions_json or []),
+                task_count=task_count,
+                requires_approval_hint=True,
+                now=now_utc,
+                commit=False,
+            )
+        if wf_plan_req.status == ApprovalStatus.APPROVED:
+            ApprovalService.validate_approved_request_for_execution(
+                db,
+                request_id=wf_plan_req.id,
+                owner_id=owner_id,
+                expected_action_spec_hash=wf_spec_hash,
+                now=now_utc,
+            )
+        else:
+            ApprovalService.approve_request(
+                db,
+                request_id=wf_plan_req.id,
+                owner_id=owner_id,
+                comment=decision_comment or f"Approved workflow plan '{plan_title}'.",
+                expected_action_spec_hash=wf_spec_hash,
+                mark_consumed=False,
+                now=now_utc,
+                commit=False,
+            )
+
+        row.workflow_status = WorkflowStatus.APPROVED
+        row.approval_decision = "APPROVED"
+        row.human_approval_required = False
+        row.approved_project_id = approved_project_id
+        row.approved_spec_hash = wf_spec_hash
+        row.approved_at = now_utc
+        row.approved_by_user_id = owner_id
+        row.approval_reason = f"Approved workflow plan '{plan_title}'."
+        row.plan_summary_json = {
+            **(row.plan_summary_json or {}),
+            "status": plan_status_val,
+            "approved_project_id": str(approved_project_id),
+            "project_name": project_name,
+            "task_count": task_count,
+        }
+        now_iso = now_utc.isoformat()
+        row.stage_history_json = [
+            *(row.stage_history_json or []),
+            {
+                "stage": "HUMAN_APPROVAL",
+                "status": "APPROVED",
+                "message": f"Approved plan '{plan_title}' ({task_count} tasks) with cryptographic override binding.",
+                "timestamp": now_iso,
+            },
+        ]
+        row.messages_json = [
+            *(row.messages_json or []),
+            {
+                "stage": "HUMAN_APPROVAL",
+                "role": "approval",
+                "content": f"User approved workflow '{plan_title}'. Ready to resume execution.",
+                "timestamp": now_iso,
+            },
+        ]
+
         db.commit()
+    except (ConflictError, ForbiddenError, WorkflowIntegrityError):
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         logger.warning("Failed to record workflow approval %s: %s", workflow_id, type(exc).__name__)
         raise ServiceDatabaseError("Unable to approve workflow.") from exc
+    except Exception:
+        db.rollback()
+        raise
 
     if payload and payload.resume_immediately:
         return resume_workflow(db, workflow_id, owner_id=owner_id, services=services)
@@ -1096,23 +1669,51 @@ def reject_workflow(
         raise ConflictError("Cannot reject a workflow after execution has started.")
 
     reason = payload.reason.strip() if payload and payload.reason else None
-    if row.planning_session_id is not None:
-        plan_row = db.get(PlanningSession, row.planning_session_id)
-        if plan_row is not None and plan_row.status.value == "DRAFT":
-            planner_service.reject_planning_session(
-                db,
-                row.planning_session_id,
-                owner_id=owner_id,
-                payload=PlanRejectRequest(reason=reason),
-            )
-
     orchestrator = _build_orchestrator(db, services=services)
     try:
+        # Advance LangGraph interrupt BEFORE opening uncommitted DB writes on SQLite so
+        # SQLAlchemyCheckpointSaver's independent session never hits a write lock.
         final_state = orchestrator.resume_from_approval(
             str(workflow_id),
             decision="rejected",
             reason=reason,
         )
+        if row.planning_session_id is not None:
+            plan_row = db.get(PlanningSession, row.planning_session_id)
+            if plan_row is not None and plan_row.status.value == "DRAFT":
+                planner_service.reject_planning_session(
+                    db,
+                    row.planning_session_id,
+                    owner_id=owner_id,
+                    payload=PlanRejectRequest(reason=reason),
+                    commit=False,
+                )
+
+        for ent_type in (ApprovalEntityType.WORKFLOW_TOOL, ApprovalEntityType.WORKFLOW_PLAN):
+            active_req = ApprovalService.find_latest_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ent_type,
+                entity_id=row.id,
+            )
+            if active_req is not None and active_req.status == ApprovalStatus.PENDING:
+                ApprovalService.reject_request(
+                    db,
+                    request_id=active_req.id,
+                    owner_id=owner_id,
+                    comment=reason or "Rejected by user during workflow approval.",
+                    commit=False,
+                )
+            elif active_req is not None and active_req.status == ApprovalStatus.APPROVED and active_req.consumed_at is None:
+                ApprovalService.invalidate_approvals_for_entity(
+                    db,
+                    owner_id=owner_id,
+                    entity_type=ent_type,
+                    entity_id=row.id,
+                    reason=reason or "Workflow rejected by user prior to execution.",
+                    commit=False,
+                )
+
         row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
         _sync_workflow_from_state(row, final_state)
         row.workflow_status = WorkflowStatus.REJECTED
@@ -1120,6 +1721,9 @@ def reject_workflow(
         row.rejection_reason = reason
         row.completed_at = _now_utc()
         db.commit()
+    except ConflictError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         logger.warning("Failed to reject workflow %s: %s", workflow_id, type(exc).__name__)
@@ -1170,6 +1774,14 @@ def resume_workflow(
 
     orchestrator = _build_orchestrator(db, services=services)
 
+    if row.workflow_status == WorkflowStatus.RUNNING:
+        return _recover_stale_running_workflow(
+            db,
+            row=row,
+            owner_id=owner_id,
+            orchestrator=orchestrator,
+        )
+
     if row.workflow_status == WorkflowStatus.APPROVED:
         if row.approval_decision != "APPROVED" or not row.approved_spec_hash:
             raise ConflictError(
@@ -1184,7 +1796,17 @@ def resume_workflow(
         )
         if not hmac.compare_digest(row.approved_spec_hash, expected_hash):
             # Overrides changed tool, permission level, or arguments after approval -> invalidate!
-            now_iso = _now_utc().isoformat()
+            now_utc = _now_utc()
+            now_iso = now_utc.isoformat()
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+                entity_id=row.id,
+                reason="Workflow task overrides changed after approval; re-approval required.",
+                now=now_utc,
+                commit=False,
+            )
             row.workflow_status = WorkflowStatus.AWAITING_APPROVAL
             row.human_approval_required = True
             row.approval_decision = None
@@ -1210,6 +1832,12 @@ def resume_workflow(
                     "timestamp": now_iso,
                 },
             ]
+            _sync_workflow_gate_approval_request(
+                db,
+                row=row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
             try:
                 db.commit()
             except SQLAlchemyError as exc:
@@ -1217,6 +1845,63 @@ def resume_workflow(
                 logger.warning("Failed invalidating workflow approval %s: %s", workflow_id, type(exc).__name__)
                 raise ServiceDatabaseError("Unable to update workflow approval state.") from exc
             return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
+
+        wf_plan_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+            entity_id=row.id,
+        )
+        if wf_plan_req is None:
+            raise ConflictError(
+                f"Workflow '{workflow_id}' is missing a canonical approval request and cannot execute."
+            )
+
+        now_utc = _now_utc()
+        claim_id = uuid.uuid4().hex
+        claim_expires_at = now_utc + timedelta(seconds=DEFAULT_WORKFLOW_CLAIM_LEASE_SECONDS)
+        try:
+            ApprovalService.consume_approved_request(
+                db,
+                request_id=wf_plan_req.id,
+                owner_id=owner_id,
+                expected_action_spec_hash=expected_hash,
+                now=now_utc,
+                commit=False,
+            )
+            claim_result = db.execute(
+                update(WorkflowRun)
+                .where(
+                    WorkflowRun.id == row.id,
+                    WorkflowRun.owner_id == owner_id,
+                    WorkflowRun.workflow_status == WorkflowStatus.APPROVED,
+                    WorkflowRun.claim_id.is_(None),
+                )
+                .values(
+                    workflow_status=WorkflowStatus.RUNNING,
+                    claim_id=claim_id,
+                    claim_acquired_at=now_utc,
+                    claim_expires_at=claim_expires_at,
+                    updated_at=now_utc,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if claim_result.rowcount != 1:
+                db.rollback()
+                raise ConflictError(
+                    f"Workflow '{workflow_id}' was already claimed or modified concurrently."
+                )
+            db.commit()
+        except (ConflictError, ForbiddenError):
+            db.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.warning("Failed claiming workflow %s: %s", workflow_id, type(exc).__name__)
+            raise ServiceDatabaseError("Unable to claim workflow approval before execution.") from exc
+        except Exception:
+            db.rollback()
+            raise
 
         try:
             if row.execution_session_id is not None:
@@ -1230,20 +1915,31 @@ def resume_workflow(
                     decision="approved",
                     task_overrides=effective_overrides,
                 )
-            row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+            row = _fence_and_release_workflow_claim(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                claim_id=claim_id,
+            )
             _sync_workflow_from_state(row, final_state)
+            _sync_workflow_gate_approval_request(
+                db,
+                row=row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
             db.commit()
             _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
-        except WorkflowEncryptionKeyError as exc:
-            db.rollback()
-            raise WorkflowSecurityConfigurationError(str(exc)) from exc
-        except WorkflowSecretIntegrityError as exc:
-            db.rollback()
-            raise WorkflowIntegrityError(str(exc)) from exc
-        except SQLAlchemyError as exc:
-            db.rollback()
-            logger.warning("Failed to resume workflow %s: %s", workflow_id, type(exc).__name__)
-            raise ServiceDatabaseError("Unable to resume approved workflow.") from exc
+        except Exception as exc:
+            _handle_post_claim_execution_exception(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                active_claim_id=claim_id,
+                orchestrator=orchestrator,
+                failure_prefix="Workflow resume failed after approval consumption",
+                exc=exc,
+            )
         return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
 
     if row.workflow_status == WorkflowStatus.FAILED and row.execution_session_id is not None:
@@ -1266,7 +1962,17 @@ def resume_workflow(
         )
         if not hash_matches and requires_restricted:
             # Escalating or altering restricted WRITE/DESTRUCTIVE overrides after failure requires fresh approval
-            now_iso = _now_utc().isoformat()
+            now_utc = _now_utc()
+            now_iso = now_utc.isoformat()
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+                entity_id=row.id,
+                reason="Restricted overrides introduced during workflow retry require fresh approval.",
+                now=now_utc,
+                commit=False,
+            )
             row.workflow_status = WorkflowStatus.AWAITING_APPROVAL
             row.human_approval_required = True
             row.approval_decision = None
@@ -1283,6 +1989,12 @@ def resume_workflow(
                     "timestamp": now_iso,
                 },
             ]
+            _sync_workflow_gate_approval_request(
+                db,
+                row=row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
             try:
                 db.commit()
             except SQLAlchemyError as exc:
@@ -1352,6 +2064,9 @@ def cancel_workflow(
     now_iso = _now_utc().isoformat()
     row.cancel_requested = True
     row.workflow_status = WorkflowStatus.CANCELLED
+    row.claim_id = None
+    row.claim_acquired_at = None
+    row.claim_expires_at = None
     row.human_approval_required = False
     row.completed_at = _now_utc()
     row.stage_history_json = [
@@ -1385,6 +2100,15 @@ def cancel_workflow(
     }
 
     try:
+        for ent_type in (ApprovalEntityType.WORKFLOW_TOOL, ApprovalEntityType.WORKFLOW_PLAN):
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ent_type,
+                entity_id=row.id,
+                reason="Workflow cancelled safely by authenticated owner.",
+                commit=False,
+            )
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()

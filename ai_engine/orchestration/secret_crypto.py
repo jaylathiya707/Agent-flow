@@ -3,6 +3,7 @@
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import os
 from typing import Any
@@ -18,6 +19,8 @@ _KEY_BYTES = 32
 _MIN_KEY_CHARS = 32
 _HKDF_SALT = b"agentflow-workflow-aes256gcm-v1"
 _HKDF_INFO = b"agentflow-workflow-checkpoint-secret-key"
+_FINGERPRINT_HKDF_SALT = b"agentflow-credential-fingerprint-v1"
+_FINGERPRINT_HKDF_INFO = b"agentflow-hmac-sha256-fingerprint-key"
 
 _PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "<workflow-encryption-key>",
@@ -171,6 +174,18 @@ def is_encrypted_envelope(value: Any) -> bool:
     return isinstance(value, str) and value.startswith(_ENVELOPE_PREFIX)
 
 
+def derive_fingerprint_hmac_key(raw_key: str | None) -> bytes:
+    """Derive a domain-separated 256-bit HMAC key for credential fingerprints (fail-closed)."""
+    master_key = derive_aes256_key(raw_key)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=_KEY_BYTES,
+        salt=_FINGERPRINT_HKDF_SALT,
+        info=_FINGERPRINT_HKDF_INFO,
+    )
+    return hkdf.derive(master_key)
+
+
 def canonical_sha256(payload: Any) -> str:
     """Compute a deterministic SHA-256 hex digest over a JSON-serializable structure."""
     encoded = json.dumps(
@@ -183,14 +198,34 @@ def canonical_sha256(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def canonical_hmac_sha256(
+    payload: Any,
+    *,
+    key_material: str | None,
+    purpose: str,
+) -> str:
+    """Compute a domain-separated HMAC-SHA256 hex fingerprint over canonical JSON (fail-closed)."""
+    hmac_key = derive_fingerprint_hmac_key(key_material)
+    encoded = json.dumps(
+        {"purpose": str(purpose), "payload": payload},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    return hmac.new(hmac_key, encoded, hashlib.sha256).hexdigest()
+
+
 __all__ = [
     "WorkflowEncryptionError",
     "WorkflowEncryptionKeyError",
     "WorkflowSecretIntegrityError",
+    "canonical_hmac_sha256",
     "canonical_sha256",
     "decrypt_json_payload",
     "decrypt_secret_bytes",
     "derive_aes256_key",
+    "derive_fingerprint_hmac_key",
     "encrypt_json_payload",
     "encrypt_secret_bytes",
     "is_encrypted_envelope",

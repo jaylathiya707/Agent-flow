@@ -1,9 +1,11 @@
 """Persistence, permissions, HITL approval, reliability, and audit services for Phase 9 external tools."""
 
 from datetime import datetime, timezone
+import hmac
 import logging
 from pathlib import Path
 import sys
+from typing import Any
 import uuid
 
 from sqlalchemy import delete, func, select
@@ -15,6 +17,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ai_engine.orchestration.secret_crypto import (  # noqa: E402
+    WorkflowEncryptionKeyError,
+    WorkflowSecretIntegrityError,
+    canonical_hmac_sha256,
+    decrypt_json_payload,
+    encrypt_json_payload,
+)
 from ai_engine.tools import (  # noqa: E402
     ControlledHttpClient,
     ExternalToolApprovalRequiredError,
@@ -33,7 +42,12 @@ from ai_engine.tools import (  # noqa: E402
     redact_sensitive_text,
 )
 from app.core.config import get_settings  # noqa: E402
-from app.models.enums import ExternalToolExecutionStatus  # noqa: E402
+from app.models.enums import (  # noqa: E402
+    ApprovalEntityType,
+    ApprovalStatus,
+    ExternalToolExecutionStatus,
+    RiskLevel,
+)
 from app.models.project import Project  # noqa: E402
 from app.models.tools import ExternalToolConfig, ExternalToolExecution  # noqa: E402
 from app.models.workflow import WorkflowRun  # noqa: E402
@@ -44,12 +58,20 @@ from app.schemas.tools import (  # noqa: E402
     ExternalToolExecutionRead,
     ExternalToolListResponse,
 )
+from app.services.approval_policy_service import (  # noqa: E402
+    evaluate_approval_policy,
+    resolve_applicable_policy,
+)
+from app.services.approval_service import ApprovalService  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
+    WorkflowSecurityConfigurationError,
 )
+from app.services.risk_classifier import classify_action_risk  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +275,180 @@ def set_tool_enabled(
     return reg.get_entry(tool_id, overrides=overrides).definition
 
 
+def _require_fingerprint_key() -> str:
+    settings = get_settings()
+    key_material = settings.workflow_encryption_key
+    if not key_material:
+        raise WorkflowSecurityConfigurationError(
+            "Workflow encryption key is not configured for credential fingerprinting. "
+            "Set AGENTFLOW_WORKFLOW_ENCRYPTION_KEY."
+        )
+    return key_material
+
+
+def _tool_arguments_aad(execution_id: uuid.UUID, owner_id: uuid.UUID, tool_id: str) -> str:
+    """Bind encrypted external tool arguments to execution, owner, and tool identity."""
+    return f"ext_tool:{execution_id}:{owner_id}:{tool_id}:arguments"
+
+
+def _encrypt_tool_arguments(
+    *,
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    tool_id: str,
+    arguments: dict[str, Any] | None,
+) -> str:
+    """Encrypt original external tool arguments with AES-256-GCM bound to execution/owner/tool."""
+    try:
+        key_material = get_settings().require_workflow_encryption_key()
+        return encrypt_json_payload(
+            dict(arguments or {}),
+            encryption_key=key_material,
+            aad=_tool_arguments_aad(execution_id, owner_id, tool_id),
+        )
+    except ValueError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _decrypt_and_verify_tool_arguments(
+    row: ExternalToolExecution,
+    *,
+    expected_raw_digest: str,
+) -> dict[str, Any]:
+    """Authenticate, decrypt, and verify integrity of stored encrypted tool arguments."""
+    if not row.encrypted_arguments:
+        raise WorkflowIntegrityError(
+            "Encrypted tool arguments are missing or cleared; fresh approval is required."
+        )
+    try:
+        key_material = get_settings().require_workflow_encryption_key()
+        decrypted = decrypt_json_payload(
+            row.encrypted_arguments,
+            encryption_key=key_material,
+            aad=_tool_arguments_aad(row.id, row.owner_id, row.tool_id),
+        )
+    except ValueError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+    except WorkflowSecretIntegrityError as exc:
+        raise WorkflowIntegrityError(str(exc)) from exc
+
+    if not isinstance(decrypted, dict):
+        raise WorkflowIntegrityError("Decrypted tool arguments must be a JSON object.")
+
+    actual_raw_digest = _compute_tool_raw_args_digest(decrypted)
+    if not hmac.compare_digest(actual_raw_digest, expected_raw_digest):
+        raise WorkflowIntegrityError(
+            "Decrypted tool arguments failed credential fingerprint verification."
+        )
+    return decrypted
+
+
+def _compute_tool_raw_args_digest(arguments: dict[str, Any] | None) -> str:
+    """Compute a keyed HMAC-SHA256 fingerprint of raw unredacted tool arguments (never persisted)."""
+    try:
+        return canonical_hmac_sha256(
+            {"arguments": dict(arguments or {})},
+            key_material=_require_fingerprint_key(),
+            purpose="external_tool_raw_args_v1",
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _get_tool_credential_version_digest(tool_id: str) -> str:
+    """Compute a keyed HMAC-SHA256 version fingerprint of relevant server tool credentials."""
+    settings = get_settings()
+    key_material = _require_fingerprint_key()
+    if tool_id == "web_search":
+        payload: dict[str, Any] = {
+            "tool_id": tool_id,
+            "provider": settings.web_search_provider or "",
+            "base_url": settings.web_search_base_url or "",
+            "api_key": settings.web_search_api_key or "",
+        }
+    else:
+        payload = {"tool_id": tool_id, "env_scope": "default"}
+    try:
+        return canonical_hmac_sha256(
+            payload,
+            key_material=key_material,
+            purpose="external_tool_cred_version_v1",
+        )
+    except WorkflowEncryptionKeyError as exc:
+        raise WorkflowSecurityConfigurationError(str(exc)) from exc
+
+
+def _compute_tool_spec_hash(
+    *,
+    tool_id: str,
+    permission_level: str,
+    granted_permissions: list[str] | set[str],
+    arguments: dict[str, object],
+    raw_args_digest: str,
+    credential_version_digest: str,
+) -> str:
+    """Bind external tool approval to tool identity, permissions, redacted args & credential digests."""
+    return ApprovalService.compute_canonical_action_hash(
+        {
+            "tool_id": tool_id,
+            "permission_level": permission_level,
+            "granted_permissions": sorted({str(p).upper() for p in granted_permissions}),
+            "arguments": dict(arguments or {}),
+            "raw_args_digest": raw_args_digest,
+            "credential_version_digest": credential_version_digest,
+        }
+    )
+
+
+def verify_or_invalidate_tool_credentials(
+    db: Session,
+    *,
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    current_arguments: dict[str, Any],
+) -> None:
+    """Detect raw argument or credential mutations after staging/approval and fail closed."""
+    row = get_owned_tool_execution_or_raise(db, execution_id=execution_id, owner_id=owner_id)
+    approval_req = ApprovalService.find_latest_request_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+        entity_id=row.id,
+    )
+    if approval_req is None or not approval_req.action_spec_hash:
+        raise ConflictError("Missing bound approval request for tool execution.")
+
+    safe_args = redact_sensitive_data(current_arguments)
+    safe_dict = safe_args if isinstance(safe_args, dict) else {}
+    raw_digest = _compute_tool_raw_args_digest(current_arguments)
+    cred_ver = _get_tool_credential_version_digest(row.tool_id)
+    incoming_hash = _compute_tool_spec_hash(
+        tool_id=row.tool_id,
+        permission_level=row.permission_level,
+        granted_permissions=list(row.granted_permissions_json or []),
+        arguments=safe_dict,
+        raw_args_digest=raw_digest,
+        credential_version_digest=cred_ver,
+    )
+    if not hmac.compare_digest(approval_req.action_spec_hash, incoming_hash):
+        row.encrypted_arguments = None
+        ApprovalService.invalidate_approvals_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+            entity_id=row.id,
+            reason="External tool credential or argument value changed; prior approval invalidated.",
+            commit=True,
+        )
+        raise WorkflowIntegrityError(
+            "External tool credential or argument change invalidated the previous approval."
+        )
+
+
 def request_tool_execution(
     db: Session,
     *,
@@ -270,17 +466,6 @@ def request_tool_execution(
         project_id=payload.project_id,
         workflow_run_id=payload.workflow_run_id,
     )
-
-    if payload.idempotency_key:
-        existing = db.scalar(
-            select(ExternalToolExecution).where(
-                ExternalToolExecution.owner_id == owner_id,
-                ExternalToolExecution.tool_id == payload.tool_id,
-                ExternalToolExecution.idempotency_key == payload.idempotency_key,
-            )
-        )
-        if existing is not None:
-            return _serialize_execution(existing)
 
     reg = registry or build_external_tool_registry_for_user(owner_id)
     exec_runner = executor or ReliableToolExecutor(reg)
@@ -313,7 +498,88 @@ def request_tool_execution(
         )
 
     redacted_args = redact_sensitive_data(payload.arguments)
-    needs_hitl = defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}
+    safe_args_dict = redacted_args if isinstance(redacted_args, dict) else {}
+    raw_args_digest = _compute_tool_raw_args_digest(payload.arguments)
+    cred_version_digest = _get_tool_credential_version_digest(defn.tool_id)
+    incoming_action_hash = _compute_tool_spec_hash(
+        tool_id=defn.tool_id,
+        permission_level=defn.permission_level,
+        granted_permissions=granted_set,
+        arguments=safe_args_dict,
+        raw_args_digest=raw_args_digest,
+        credential_version_digest=cred_version_digest,
+    )
+
+    if payload.idempotency_key:
+        existing = db.scalar(
+            select(ExternalToolExecution).where(
+                ExternalToolExecution.owner_id == owner_id,
+                ExternalToolExecution.tool_id == payload.tool_id,
+                ExternalToolExecution.idempotency_key == payload.idempotency_key,
+            )
+        )
+        if existing is not None:
+            existing_req = ApprovalService.find_latest_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+                entity_id=existing.id,
+            )
+            if (
+                existing_req is not None
+                and existing_req.status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED)
+                and existing_req.action_spec_hash
+                and not hmac.compare_digest(existing_req.action_spec_hash, incoming_action_hash)
+            ):
+                existing.encrypted_arguments = None
+                ApprovalService.invalidate_approvals_for_entity(
+                    db,
+                    owner_id=owner_id,
+                    entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+                    entity_id=existing.id,
+                    reason="Credential or argument change on idempotency_key invalidated prior approval.",
+                    commit=True,
+                )
+                raise ConflictError(
+                    "Arguments or credentials do not match existing idempotency_key; prior approval invalidated."
+                )
+            return _serialize_execution(existing)
+    raw_risk = classify_action_risk(
+        entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+        tool_id=defn.tool_id,
+        permission_level=defn.permission_level,
+        requires_approval=defn.requires_approval,
+        category=defn.category,
+        arguments=payload.arguments,
+        granted_permissions=granted_set,
+        untrusted_metadata=payload.arguments,
+    )
+    user_policy = resolve_applicable_policy(
+        db,
+        owner_id=owner_id,
+        scope_type="TOOL",
+        scope_key=defn.tool_id,
+    )
+    policy_eval = evaluate_approval_policy(
+        db,
+        owner_id=owner_id,
+        risk_assessment=raw_risk,
+        entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+        tool_id=defn.tool_id,
+        permission_level=defn.permission_level,
+        granted_permissions=granted_set,
+        is_restricted_external_http=(defn.category == "http_api" and defn.requires_approval),
+        requires_approval_hint=defn.requires_approval,
+        scope_type="TOOL",
+        scope_key=defn.tool_id,
+    )
+    policy_requires_hitl = user_policy is not None and policy_eval.requires_human_approval
+    needs_hitl = (
+        defn.requires_approval
+        or defn.permission_level in {"WRITE", "DESTRUCTIVE"}
+        or raw_risk.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}
+        or policy_requires_hitl
+    )
 
     # Never allow an agent to approve its own restricted action!
     explicit_human_approval = (
@@ -322,8 +588,28 @@ def request_tool_execution(
     if needs_hitl and not explicit_human_approval:
         allow_pre_approved = False
 
+    if needs_hitl and explicit_human_approval and payload.workflow_run_id is not None:
+        wf_tool_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.WORKFLOW_TOOL,
+            entity_id=payload.workflow_run_id,
+        )
+        if wf_tool_req is not None and wf_tool_req.status != ApprovalStatus.APPROVED:
+            raise ConflictError(
+                f"Workflow tool approval is not APPROVED (status: {wf_tool_req.status.value})."
+            )
+
     if needs_hitl and not allow_pre_approved:
+        exec_id = uuid.uuid4()
+        enc_args = _encrypt_tool_arguments(
+            execution_id=exec_id,
+            owner_id=owner_id,
+            tool_id=defn.tool_id,
+            arguments=payload.arguments,
+        )
         row = ExternalToolExecution(
+            id=exec_id,
             owner_id=owner_id,
             project_id=payload.project_id,
             workflow_run_id=payload.workflow_run_id,
@@ -336,13 +622,42 @@ def request_tool_execution(
             idempotency_key=payload.idempotency_key,
             requested_by_agent=payload.requested_by_agent,
             granted_permissions_json=sorted(granted_set),
-            arguments_json=redacted_args if isinstance(redacted_args, dict) else {},
+            arguments_json=safe_args_dict,
+            encrypted_arguments=enc_args,
             output_json={},
             is_live_data=entry.is_live_data,
             max_attempts=defn.retry_policy.max_attempts if defn.retry_policy.retryable else 1,
         )
+        action_hash = incoming_action_hash
         try:
             db.add(row)
+            db.flush()
+            ApprovalService.ensure_pending_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+                entity_id=row.id,
+                workflow_run_id=payload.workflow_run_id,
+                requested_by_agent=payload.requested_by_agent,
+                action_spec_hash=action_hash,
+                redacted_payload={
+                    "tool_id": defn.tool_id,
+                    "arguments": safe_args_dict,
+                    "raw_args_digest": raw_args_digest,
+                    "credential_version_digest": cred_version_digest,
+                },
+                tool_id=defn.tool_id,
+                permission_level=defn.permission_level,
+                requires_approval_hint=True,
+                category=defn.category,
+                arguments=payload.arguments,
+                granted_permissions=granted_set,
+                is_restricted_external_http=(defn.category == "http_api" and defn.requires_approval),
+                untrusted_metadata=payload.arguments,
+                scope_type="TOOL",
+                scope_key=defn.tool_id,
+                commit=False,
+            )
             db.commit()
             db.refresh(row)
         except SQLAlchemyError as exc:
@@ -445,19 +760,111 @@ def approve_and_execute_tool(
     reg = registry or build_external_tool_registry_for_user(owner_id)
     exec_runner = executor or ReliableToolExecutor(reg)
     overrides = _load_user_overrides(db, owner_id)
+    now_utc = _now_utc()
 
-    row.approved_by_user_id = owner_id
-    row.approval_decision = "APPROVED"
-    row.approval_reason = payload.reason.strip() if payload and payload.reason else None
-    row.approved_at = _now_utc()
-    row.status = ExternalToolExecutionStatus.RUNNING
-    row.started_at = _now_utc()
+    approval_req = ApprovalService.find_latest_request_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+        entity_id=row.id,
+    )
+    if approval_req is None:
+        raise ConflictError(
+            f"Canonical approval request is missing for tool execution '{execution_id}'."
+        )
+
+    redacted_snap = (
+        approval_req.redacted_payload_json
+        if isinstance(approval_req.redacted_payload_json, dict)
+        else {}
+    )
+    stored_raw_digest = str(redacted_snap.get("raw_args_digest") or "")
+    stored_cred_ver = str(redacted_snap.get("credential_version_digest") or "")
+    current_cred_ver = _get_tool_credential_version_digest(row.tool_id)
+    if len(stored_raw_digest) != 64 or len(stored_cred_ver) != 64:
+        raise WorkflowIntegrityError(
+            "Approval request is missing credential integrity fingerprint."
+        )
+    if not hmac.compare_digest(stored_cred_ver, current_cred_ver):
+        row.encrypted_arguments = None
+        ApprovalService.invalidate_approvals_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+            entity_id=row.id,
+            reason="Tool environment credentials rotated since request creation.",
+            now=now_utc,
+            commit=True,
+        )
+        raise WorkflowIntegrityError(
+            "Tool credential version changed after staging; fresh approval required."
+        )
+
+    expected_hash = _compute_tool_spec_hash(
+        tool_id=row.tool_id,
+        permission_level=row.permission_level,
+        granted_permissions=list(row.granted_permissions_json or []),
+        arguments=dict(row.arguments_json or {}),
+        raw_args_digest=stored_raw_digest,
+        credential_version_digest=current_cred_ver,
+    )
+
+    if approval_req.status == ApprovalStatus.PENDING and approval_req.expires_at is not None:
+        exp = (
+            approval_req.expires_at.replace(tzinfo=timezone.utc)
+            if approval_req.expires_at.tzinfo is None
+            else approval_req.expires_at.astimezone(timezone.utc)
+        )
+        if now_utc >= exp:
+            ApprovalService.expire_overdue_requests(db, owner_id=owner_id, now=now_utc, commit=True)
+            raise ConflictError(
+                f"Approval request for tool execution '{execution_id}' has expired."
+            )
+
+    decision_reason = (
+        redact_sensitive_text(payload.reason.strip())
+        if payload and payload.reason and payload.reason.strip()
+        else f"Approved {row.tool_id} execution by owner."
+    )
 
     try:
+        if approval_req.status == ApprovalStatus.APPROVED:
+            ApprovalService.consume_approved_request(
+                db,
+                request_id=approval_req.id,
+                owner_id=owner_id,
+                expected_action_spec_hash=expected_hash,
+                now=now_utc,
+                commit=False,
+            )
+        else:
+            ApprovalService.approve_request(
+                db,
+                request_id=approval_req.id,
+                owner_id=owner_id,
+                comment=decision_reason,
+                expected_action_spec_hash=expected_hash,
+                mark_consumed=True,
+                now=now_utc,
+                commit=False,
+            )
+
+        execution_args = _decrypt_and_verify_tool_arguments(
+            row,
+            expected_raw_digest=stored_raw_digest,
+        )
+
+        row.approved_by_user_id = owner_id
+        row.approval_decision = "APPROVED"
+        row.approval_reason = payload.reason.strip() if payload and payload.reason else None
+        row.approved_at = now_utc
+        row.status = ExternalToolExecutionStatus.RUNNING
+        row.started_at = now_utc
         db.flush()
+
         result = exec_runner.execute(
             row.tool_id,
-            dict(row.arguments_json or {}),
+            execution_args,
             granted_permissions=set(row.granted_permissions_json or ["READ", "WRITE"]),
             human_approved=True,
             user_overrides=overrides,
@@ -473,18 +880,27 @@ def approve_and_execute_tool(
         row.attempts_made = result.attempts_made
         row.duration_ms = result.duration_ms
         row.completed_at = _now_utc()
+        if row.status in _TERMINAL_STATUSES:
+            row.encrypted_arguments = None
         db.commit()
         db.refresh(row)
+    except (ConflictError, ForbiddenError, WorkflowIntegrityError, WorkflowSecurityConfigurationError):
+        db.rollback()
+        raise
     except (ExternalToolValidationError, ExternalToolSecurityError, ExternalToolConfigurationError) as exc:
         row.status = ExternalToolExecutionStatus.FAILED
         row.error_message = redact_sensitive_text(str(exc))
         row.error_code = getattr(exc, "error_code", "TOOL_ERROR")
         row.completed_at = _now_utc()
+        row.encrypted_arguments = None
         db.commit()
         db.refresh(row)
     except SQLAlchemyError as exc:
         db.rollback()
         raise ServiceDatabaseError("Unable to execute approved tool request.") from exc
+    except Exception:
+        db.rollback()
+        raise
 
     return _serialize_execution(row)
 
@@ -502,15 +918,37 @@ def reject_tool_execution(
         raise ConflictError(
             f"Tool execution '{execution_id}' cannot be rejected in status '{row.status.value}'."
         )
+    reason_text = payload.reason.strip() if payload and payload.reason else "Rejected by user."
+    now_utc = _now_utc()
     row.approved_by_user_id = owner_id
     row.approval_decision = "REJECTED"
-    row.approval_reason = payload.reason.strip() if payload and payload.reason else "Rejected by user."
-    row.approved_at = _now_utc()
+    row.approval_reason = reason_text
+    row.approved_at = now_utc
     row.status = ExternalToolExecutionStatus.REJECTED
-    row.completed_at = _now_utc()
+    row.encrypted_arguments = None
+    row.completed_at = now_utc
     try:
+        pending_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+            entity_id=row.id,
+            statuses=(ApprovalStatus.PENDING,),
+        )
+        if pending_req is not None:
+            ApprovalService.reject_request(
+                db,
+                request_id=pending_req.id,
+                owner_id=owner_id,
+                comment=reason_text,
+                now=now_utc,
+                commit=False,
+            )
         db.commit()
         db.refresh(row)
+    except ConflictError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise ServiceDatabaseError("Unable to record tool rejection.") from exc
@@ -531,12 +969,31 @@ def cancel_tool_execution(
         )
     row.cancel_requested = True
     row.status = ExternalToolExecutionStatus.CANCELLED
+    row.encrypted_arguments = None
     row.error_message = "Cancelled by authenticated user."
     row.error_code = "CANCELLED"
     row.completed_at = _now_utc()
     try:
+        pending_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXTERNAL_TOOL,
+            entity_id=row.id,
+            statuses=(ApprovalStatus.PENDING,),
+        )
+        if pending_req is not None:
+            ApprovalService.cancel_request(
+                db,
+                request_id=pending_req.id,
+                owner_id=owner_id,
+                reason="Cancelled by authenticated user.",
+                commit=False,
+            )
         db.commit()
         db.refresh(row)
+    except ConflictError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise ServiceDatabaseError("Unable to cancel tool execution.") from exc

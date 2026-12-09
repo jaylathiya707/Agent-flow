@@ -1,5 +1,6 @@
 """Persistence, validation, history, and transactional approval services for Planner."""
 
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import sys
@@ -28,6 +29,8 @@ from ai_engine.planner import (  # noqa: E402
 from ai_engine.planner.effort_estimator import APPROXIMATION_NOTE  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 from app.models.enums import (  # noqa: E402
+    ApprovalEntityType,
+    ApprovalStatus,
     PlanStatus,
     PlanValidationStatus,
     TaskPriority,
@@ -53,11 +56,13 @@ from app.schemas.planner import (  # noqa: E402
     PlanningSessionRead,
     PlanningSessionSummary,
 )
+from app.services.approval_service import ApprovalService  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
     ResourceNotFoundError,
     ServiceDatabaseError,
+    WorkflowIntegrityError,
 )
 from app.services import memory_service, research_service, tool_service  # noqa: E402
 
@@ -97,6 +102,108 @@ def _get_owned_session_or_raise(
     if session.owner_id != owner_id:
         raise ForbiddenError("You do not have permission to access this planning session.")
     return session
+
+
+def _compute_plan_spec_hash(session: PlanningSession) -> str:
+    """Compute canonical SHA-256 digest of a PlanningSession's plan, milestones, tasks & DAG."""
+    milestone_key_by_id = {m.id: m.milestone_key for m in session.milestones}
+    temp_id_by_task_id = {t.id: t.temp_id for t in session.tasks}
+
+    ordered_milestones = [
+        {
+            "milestone_key": m.milestone_key,
+            "title": m.title,
+            "description": m.description,
+            "sequence_order": int(m.sequence_order),
+        }
+        for m in sorted(session.milestones, key=lambda item: item.sequence_order)
+    ]
+    ordered_tasks = [
+        {
+            "temp_id": t.temp_id,
+            "title": t.title,
+            "description": t.description,
+            "priority": t.priority.value,
+            "estimated_hours": float(t.estimated_hours),
+            "milestone_key": milestone_key_by_id.get(t.milestone_id) if t.milestone_id else None,
+            "execution_order": int(t.execution_order),
+            "requires_human_approval": bool(t.requires_human_approval),
+            "subtasks_json": list(t.subtasks_json or []),
+        }
+        for t in sorted(session.tasks, key=lambda item: item.execution_order)
+    ]
+    ordered_deps = sorted(
+        (
+            temp_id_by_task_id.get(edge.task_id, ""),
+            temp_id_by_task_id.get(edge.depends_on_task_id, ""),
+        )
+        for edge in session.dependencies
+    )
+    return ApprovalService.compute_canonical_action_hash(
+        {
+            "plan_id": str(session.id),
+            "plan_title": session.plan_title,
+            "plan_summary": session.plan_summary,
+            "objective": session.objective,
+            "total_estimated_hours": float(session.total_estimated_hours),
+            "milestones": ordered_milestones,
+            "tasks": ordered_tasks,
+            "dependencies": ordered_deps,
+        }
+    )
+
+
+def _plan_classifier_specs(session: PlanningSession) -> list[dict[str, object]]:
+    return [
+        {
+            "temp_id": t.temp_id,
+            "title": t.title,
+            "requires_human_approval": bool(t.requires_human_approval),
+        }
+        for t in sorted(session.tasks, key=lambda item: item.execution_order)
+    ]
+
+
+def invalidate_plan_approval_if_modified(
+    db: Session,
+    *,
+    plan_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    reason: str = "Plan specification modified; prior approval invalidated.",
+    commit: bool = True,
+) -> int:
+    """Invalidate active/unconsumed approvals and re-stage a fresh PENDING request if DRAFT."""
+    session = _get_owned_session_or_raise(db, plan_id, owner_id)
+    count = ApprovalService.invalidate_approvals_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.PLANNING_SESSION,
+        entity_id=session.id,
+        reason=reason,
+        commit=False,
+    )
+    if session.status == PlanStatus.DRAFT:
+        ApprovalService.ensure_pending_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.PLANNING_SESSION,
+            entity_id=session.id,
+            requested_by_agent="planner_agent",
+            action_spec_hash=_compute_plan_spec_hash(session),
+            redacted_payload={
+                "plan_title": session.plan_title,
+                "task_count": len(session.tasks),
+            },
+            task_specs=_plan_classifier_specs(session),
+            task_count=len(session.tasks),
+            requires_approval_hint=True,
+            commit=False,
+        )
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return count
 
 
 def _serialize_planning_session(session: PlanningSession) -> PlanningSessionRead:
@@ -318,6 +425,25 @@ def generate_and_save_plan(
                     )
                 )
 
+        db.flush()
+        db.expire(session, ["milestones", "tasks", "dependencies"])
+        staged_session = _get_owned_session_or_raise(db, session.id, owner_id)
+        ApprovalService.ensure_pending_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.PLANNING_SESSION,
+            entity_id=staged_session.id,
+            requested_by_agent="planner_agent",
+            action_spec_hash=_compute_plan_spec_hash(staged_session),
+            redacted_payload={
+                "plan_title": staged_session.plan_title,
+                "task_count": len(staged_session.tasks),
+            },
+            task_specs=_plan_classifier_specs(staged_session),
+            task_count=len(staged_session.tasks),
+            requires_approval_hint=True,
+            commit=False,
+        )
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
@@ -408,6 +534,8 @@ def approve_planning_session(
     *,
     owner_id: uuid.UUID,
     payload: PlanApproveRequest | None = None,
+    commit: bool = True,
+    decision_comment: str | None = None,
 ) -> PlanApproveResponse:
     """Atomically approve a DRAFT plan and create its Project and Task records."""
     session = _get_owned_session_or_raise(db, plan_id, owner_id)
@@ -416,6 +544,50 @@ def approve_planning_session(
         raise ConflictError("This planning session has already been approved.")
     if session.status == PlanStatus.REJECTED:
         raise ConflictError("Rejected planning sessions cannot be approved.")
+
+    now_utc = datetime.now(timezone.utc)
+    pre_edit_hash = _compute_plan_spec_hash(session)
+    latest_req = ApprovalService.find_latest_request_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.PLANNING_SESSION,
+        entity_id=session.id,
+    )
+    if latest_req is not None:
+        if latest_req.status == ApprovalStatus.PENDING and latest_req.expires_at is not None:
+            exp = (
+                latest_req.expires_at.replace(tzinfo=timezone.utc)
+                if latest_req.expires_at.tzinfo is None
+                else latest_req.expires_at.astimezone(timezone.utc)
+            )
+            if now_utc >= exp:
+                ApprovalService.expire_overdue_requests(
+                    db, owner_id=owner_id, now=now_utc, commit=commit
+                )
+                raise ConflictError("Plan approval request has expired and must be regenerated.")
+        elif latest_req.status in (ApprovalStatus.EXPIRED, ApprovalStatus.REJECTED):
+            raise ConflictError(
+                f"Plan approval request is '{latest_req.status.value}' and cannot approve this plan."
+            )
+        elif latest_req.status == ApprovalStatus.APPROVED and latest_req.consumed_at is not None:
+            raise ConflictError("Plan approval request has already been consumed.")
+        elif (
+            latest_req.status == ApprovalStatus.APPROVED
+            and latest_req.action_spec_hash
+            and latest_req.action_spec_hash != pre_edit_hash
+        ):
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.PLANNING_SESSION,
+                entity_id=session.id,
+                reason="Plan specification changed after prior approval.",
+                now=now_utc,
+                commit=commit,
+            )
+            raise WorkflowIntegrityError(
+                "Plan was modified after approval; previous approval invalidated."
+            )
 
     # Apply and strictly validate any user task edits before creating Project/Task records.
     if payload and payload.tasks is not None:
@@ -522,6 +694,80 @@ def approve_planning_session(
             db.expire(session, ["tasks", "dependencies"])
             session = _get_owned_session_or_raise(db, plan_id, owner_id)
 
+        post_edit_hash = _compute_plan_spec_hash(session)
+        if post_edit_hash != pre_edit_hash:
+            if latest_req is not None and latest_req.status == ApprovalStatus.APPROVED:
+                raise WorkflowIntegrityError(
+                    "Approved plan cannot be modified during execution without re-approval."
+                )
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.PLANNING_SESSION,
+                entity_id=session.id,
+                reason="Draft plan edited prior to approval; staging updated request.",
+                now=now_utc,
+                commit=False,
+            )
+            req_to_approve = ApprovalService.create_approval_request(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.PLANNING_SESSION,
+                entity_id=session.id,
+                requested_by_agent="planner_agent",
+                action_spec_hash=post_edit_hash,
+                redacted_payload={"plan_title": session.plan_title, "task_count": len(session.tasks)},
+                task_specs=_plan_classifier_specs(session),
+                task_count=len(session.tasks),
+                requires_approval_hint=True,
+                now=now_utc,
+                commit=False,
+            )
+            ApprovalService.approve_request(
+                db,
+                request_id=req_to_approve.id,
+                owner_id=owner_id,
+                comment=decision_comment or "Plan edited and approved by authenticated owner.",
+                expected_action_spec_hash=post_edit_hash,
+                mark_consumed=True,
+                now=now_utc,
+                commit=False,
+            )
+        elif latest_req is not None and latest_req.status == ApprovalStatus.APPROVED:
+            ApprovalService.consume_approved_request(
+                db,
+                request_id=latest_req.id,
+                owner_id=owner_id,
+                expected_action_spec_hash=post_edit_hash,
+                now=now_utc,
+                commit=False,
+            )
+        else:
+            req_to_approve = ApprovalService.ensure_pending_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.PLANNING_SESSION,
+                entity_id=session.id,
+                requested_by_agent="planner_agent",
+                action_spec_hash=post_edit_hash,
+                redacted_payload={"plan_title": session.plan_title, "task_count": len(session.tasks)},
+                task_specs=_plan_classifier_specs(session),
+                task_count=len(session.tasks),
+                requires_approval_hint=True,
+                now=now_utc,
+                commit=False,
+            )
+            ApprovalService.approve_request(
+                db,
+                request_id=req_to_approve.id,
+                owner_id=owner_id,
+                comment=decision_comment or "Plan approved by authenticated owner.",
+                expected_action_spec_hash=post_edit_hash,
+                mark_consumed=True,
+                now=now_utc,
+                commit=False,
+            )
+
         project = Project(
             owner_id=owner_id,
             name=project_name,
@@ -563,17 +809,29 @@ def approve_planning_session(
 
         session.approved_project_id = project.id
         session.status = PlanStatus.APPROVED
-        db.commit()
-    except ConflictError:
-        db.rollback()
+        session.approved_at = now_utc
+        session.approved_by_user_id = owner_id
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+    except (ConflictError, WorkflowIntegrityError):
+        if commit:
+            db.rollback()
         raise
     except HTTPException:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise
     except SQLAlchemyError as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.warning("Failed to approve planning session %s: %s", plan_id, type(exc).__name__)
         raise ServiceDatabaseError("Unable to approve plan; transaction rolled back.") from exc
+    except Exception:
+        if commit:
+            db.rollback()
+        raise
 
     refreshed = _get_owned_session_or_raise(db, session.id, owner_id)
     return PlanApproveResponse(
@@ -591,6 +849,7 @@ def reject_planning_session(
     *,
     owner_id: uuid.UUID,
     payload: PlanRejectRequest | None = None,
+    commit: bool = True,
 ) -> PlanningSessionRead:
     """Mark a DRAFT planning session as REJECTED without creating project/tasks."""
     session = _get_owned_session_or_raise(db, plan_id, owner_id)
@@ -598,16 +857,41 @@ def reject_planning_session(
     if session.status == PlanStatus.APPROVED:
         raise ConflictError("Approved planning sessions cannot be rejected.")
 
-    if payload and payload.reason and payload.reason.strip():
+    reason = payload.reason.strip() if payload and payload.reason and payload.reason.strip() else None
+    if reason:
         warnings = list(session.validation_warnings_json or [])
-        warnings.append(f"Rejected by user: {payload.reason.strip()}")
+        warnings.append(f"Rejected by user: {reason}")
         session.validation_warnings_json = warnings
 
     session.status = PlanStatus.REJECTED
+    session.rejection_reason = reason
     try:
-        db.commit()
+        pending_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.PLANNING_SESSION,
+            entity_id=session.id,
+            statuses=(ApprovalStatus.PENDING,),
+        )
+        if pending_req is not None:
+            ApprovalService.reject_request(
+                db,
+                request_id=pending_req.id,
+                owner_id=owner_id,
+                comment=reason or "Rejected by user during plan review.",
+                commit=False,
+            )
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+    except ConflictError:
+        if commit:
+            db.rollback()
+        raise
     except SQLAlchemyError as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.warning("Failed to reject planning session %s: %s", plan_id, type(exc).__name__)
         raise ServiceDatabaseError("Unable to reject planning session.") from exc
 

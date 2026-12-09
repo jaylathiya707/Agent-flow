@@ -106,6 +106,57 @@ class ExternalToolExecutionStatus(str, Enum):
     REJECTED = "REJECTED"
 
 
+class RiskLevel(str, Enum):
+    """Server-classified Phase 10 HITL risk severity level."""
+
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class ApprovalEntityType(str, Enum):
+    """Domain entity governed by a Phase 10 ApprovalRequest."""
+
+    PLANNING_SESSION = "PLANNING_SESSION"
+    EXECUTION_SESSION = "EXECUTION_SESSION"
+    WORKFLOW_PLAN = "WORKFLOW_PLAN"
+    WORKFLOW_TOOL = "WORKFLOW_TOOL"
+    EXTERNAL_TOOL = "EXTERNAL_TOOL"
+
+
+class ApprovalStatus(str, Enum):
+    """Lifecycle status of a centralized Phase 10 ApprovalRequest."""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+
+
+class ApprovalAuditEventType(str, Enum):
+    """Append-only Phase 10 governance audit trail event types."""
+
+    CREATED = "CREATED"
+    POLICY_EVALUATED = "POLICY_EVALUATED"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+    CONSUMED = "CONSUMED"
+    HASH_MISMATCH_BLOCKED = "HASH_MISMATCH_BLOCKED"
+
+
+class GovernanceNotificationType(str, Enum):
+    """Persistent Phase 10 HITL notification event categories."""
+
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    APPROVAL_EXPIRING_SOON = "APPROVAL_EXPIRING_SOON"
+    APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
+    APPROVAL_DECIDED = "APPROVAL_DECIDED"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

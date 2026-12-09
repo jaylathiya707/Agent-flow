@@ -110,6 +110,26 @@ class WorkflowRun(Base, TimestampMixin):
     approved_spec_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tool_approval_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    claim_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_acquired_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+        nullable=True,
+    )
     cancel_requested: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -130,7 +150,10 @@ class WorkflowRun(Base, TimestampMixin):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    owner: Mapped["User"] = relationship(back_populates="workflow_runs")
+    owner: Mapped["User"] = relationship(
+        foreign_keys=[owner_id],
+        back_populates="workflow_runs",
+    )
     research_report: Mapped["ResearchReport | None"] = relationship()
     planning_session: Mapped["PlanningSession | None"] = relationship()
     execution_session: Mapped["ExecutionSession | None"] = relationship()

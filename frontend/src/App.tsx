@@ -4,6 +4,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DashboardView } from "./components/DashboardView";
 import { ExecutionView } from "./components/ExecutionView";
 import { ExternalToolsView } from "./components/ExternalToolsView";
+import { GovernanceView } from "./components/GovernanceView";
 import { KnowledgeBaseView } from "./components/KnowledgeBaseView";
 import { OrchestrationView } from "./components/OrchestrationView";
 import { PlannerView } from "./components/PlannerView";
@@ -44,6 +45,7 @@ import {
   fetchExecutions,
   fetchExternalToolHistory,
   fetchExternalTools,
+  fetchGovernanceNotifications,
   fetchHealthStatus,
   fetchKnowledgeDocumentDetail,
   fetchKnowledgeDocuments,
@@ -127,7 +129,8 @@ type ActiveTab =
   | "executions"
   | "workflows"
   | "knowledge"
-  | "tools";
+  | "tools"
+  | "governance";
 
 interface NotificationState {
   type: "success" | "error";
@@ -267,6 +270,9 @@ export function App() {
   const [deletingToolExecId, setDeletingToolExecId] = useState<string | null>(null);
   const [externalToolsError, setExternalToolsError] = useState<string | null>(null);
 
+  // Phase 10 Governance notification badge state
+  const [governanceUnreadCount, setGovernanceUnreadCount] = useState(0);
+
   const notify = useCallback((type: "success" | "error", message: string) => {
     setNotification({ type, message });
   }, []);
@@ -315,6 +321,7 @@ export function App() {
     setTogglingToolId(null);
     setDecidingToolExecId(null);
     setExternalToolsError(null);
+    setGovernanceUnreadCount(0);
     setActiveTab("dashboard");
     setNotification(null);
   }, []);
@@ -467,6 +474,18 @@ export function App() {
     [selectedProjectId, statusFilter, priorityFilter, taskSearch, sortBy, sortOrder, taskOffset]
   );
 
+  const loadGovernanceUnreadCount = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const data = await fetchGovernanceNotifications(
+        { unread_only: true, limit: 1 },
+        signal
+      );
+      setGovernanceUnreadCount(data.unread_count);
+    } catch {
+      // Non-blocking header badge sync; GovernanceView shows explicit errors when open.
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) {
       return;
@@ -474,8 +493,9 @@ export function App() {
     const controller = new AbortController();
     void loadHealth(controller.signal);
     void loadStats(controller.signal);
+    void loadGovernanceUnreadCount(controller.signal);
     return () => controller.abort();
-  }, [currentUser, loadHealth, loadStats]);
+  }, [currentUser, loadHealth, loadStats, loadGovernanceUnreadCount]);
 
   useEffect(() => {
     if (!currentUser) {
@@ -1590,7 +1610,7 @@ export function App() {
 
           <div className="flex flex-wrap items-center justify-between lg:justify-end gap-3">
             <nav
-              className="flex items-center rounded-lg border border-slate-800 bg-slate-900/80 p-1"
+              className="flex flex-wrap items-center rounded-lg border border-slate-800 bg-slate-900/80 p-1"
               aria-label="Main navigation"
             >
               {(
@@ -1604,19 +1624,32 @@ export function App() {
                   { id: "workflows", label: "Workflows" },
                   { id: "knowledge", label: "Knowledge & Memory" },
                   { id: "tools", label: "External Tools" },
+                  { id: "governance", label: "Governance" },
                 ] as const
               ).map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     activeTab === item.id
                       ? "bg-indigo-600 text-white"
                       : "text-slate-300 hover:text-white hover:bg-slate-800"
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.id === "governance" && governanceUnreadCount > 0 && (
+                    <span
+                      className={`rounded-full border px-1.5 py-0.2 text-[10px] font-semibold ${
+                        activeTab === "governance"
+                          ? "border-white/30 bg-white/15 text-white"
+                          : "border-amber-500/40 bg-amber-500/20 text-amber-200"
+                      }`}
+                      aria-label={`${governanceUnreadCount} unread governance notifications`}
+                    >
+                      {governanceUnreadCount}
+                    </span>
+                  )}
                 </button>
               ))}
             </nav>
@@ -1950,11 +1983,18 @@ export function App() {
             onDeleteExecution={handleDeleteExternalTool}
           />
         )}
+
+        {activeTab === "governance" && (
+          <GovernanceView
+            onNotify={notify}
+            onUnreadCountChange={setGovernanceUnreadCount}
+          />
+        )}
       </main>
 
       {/* Footer */}
       <footer className="border-t border-slate-800/80 py-4 px-6 text-center text-xs text-slate-500">
-        AgentFlow • Phase 9 External Tool Integration & Multi-Agent Orchestration Workspace
+        AgentFlow • Phase 10 Human-in-the-Loop Governance & Multi-Agent Orchestration Workspace
       </footer>
 
       {/* Modals */}

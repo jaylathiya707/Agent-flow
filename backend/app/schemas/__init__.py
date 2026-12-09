@@ -20,6 +20,22 @@ from app.schemas.execution import (
     ExecutionTaskOverride,
     ToolExecutionRecordRead,
 )
+from app.schemas.governance import (
+    ApprovalApproveRequest,
+    ApprovalAuditLogListResponse,
+    ApprovalAuditLogRead,
+    ApprovalDecisionResponse,
+    ApprovalPolicyCreateRequest,
+    ApprovalPolicyListResponse,
+    ApprovalPolicyRead,
+    ApprovalPolicyUpdateRequest,
+    ApprovalRejectRequest,
+    ApprovalRequestListResponse,
+    ApprovalRequestRead,
+    GovernanceNotificationListResponse,
+    GovernanceNotificationRead,
+    GovernanceNotificationReadAllResponse,
+)
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
 from app.schemas.orchestration import (
     WorkflowApproveRequest,
@@ -67,6 +83,17 @@ from app.schemas.task import (
 from app.schemas.user import UserCreate, UserRead, UserUpdate
 
 __all__ = [
+    "ApprovalApproveRequest",
+    "ApprovalAuditLogListResponse",
+    "ApprovalAuditLogRead",
+    "ApprovalDecisionResponse",
+    "ApprovalPolicyCreateRequest",
+    "ApprovalPolicyListResponse",
+    "ApprovalPolicyRead",
+    "ApprovalPolicyUpdateRequest",
+    "ApprovalRejectRequest",
+    "ApprovalRequestListResponse",
+    "ApprovalRequestRead",
     "AuthMessageResponse",
     "DashboardStatsResponse",
     "DatabaseHealthResponse",
@@ -80,6 +107,9 @@ __all__ = [
     "ExecutionStartRequest",
     "ExecutionTaskAttemptRead",
     "ExecutionTaskOverride",
+    "GovernanceNotificationListResponse",
+    "GovernanceNotificationRead",
+    "GovernanceNotificationReadAllResponse",
     "HealthResponse",
     "PlanApproveRequest",
     "PlanApproveResponse",

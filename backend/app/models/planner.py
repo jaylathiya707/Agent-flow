@@ -1,11 +1,13 @@
 """SQLAlchemy ORM models for persistent Intelligent Planner sessions."""
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 import uuid
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    DateTime,
     Enum,
     Float,
     ForeignKey,
@@ -111,8 +113,24 @@ class PlanningSession(Base, TimestampMixin):
         server_default=text("0"),
         nullable=False,
     )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    rejection_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
 
-    owner: Mapped["User"] = relationship(back_populates="planning_sessions")
+    owner: Mapped["User"] = relationship(
+        foreign_keys=[owner_id],
+        back_populates="planning_sessions",
+    )
     approved_project: Mapped["Project | None"] = relationship()
     research_report: Mapped["ResearchReport | None"] = relationship(
         back_populates="planning_sessions",

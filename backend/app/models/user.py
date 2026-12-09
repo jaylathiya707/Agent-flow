@@ -10,6 +10,12 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.execution import ExecutionSession
+    from app.models.governance import (
+        ApprovalAuditLog,
+        ApprovalPolicy,
+        ApprovalRequest,
+        GovernanceNotification,
+    )
     from app.models.memory import AgentMemory, KnowledgeDocument
     from app.models.planner import PlanningSession
     from app.models.project import Project
@@ -64,6 +70,7 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     planning_sessions: Mapped[list["PlanningSession"]] = relationship(
+        foreign_keys="PlanningSession.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )
@@ -72,10 +79,12 @@ class User(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
     execution_sessions: Mapped[list["ExecutionSession"]] = relationship(
+        foreign_keys="ExecutionSession.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )
     workflow_runs: Mapped[list["WorkflowRun"]] = relationship(
+        foreign_keys="WorkflowRun.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )
@@ -93,6 +102,26 @@ class User(Base, TimestampMixin):
     )
     external_tool_executions: Mapped[list["ExternalToolExecution"]] = relationship(
         foreign_keys="ExternalToolExecution.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    approval_policies: Mapped[list["ApprovalPolicy"]] = relationship(
+        foreign_keys="ApprovalPolicy.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    approval_requests: Mapped[list["ApprovalRequest"]] = relationship(
+        foreign_keys="ApprovalRequest.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    approval_audit_logs: Mapped[list["ApprovalAuditLog"]] = relationship(
+        foreign_keys="ApprovalAuditLog.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    governance_notifications: Mapped[list["GovernanceNotification"]] = relationship(
+        foreign_keys="GovernanceNotification.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )

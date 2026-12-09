@@ -2,6 +2,16 @@ import type {
   AgentMemoryCreatePayload,
   AgentMemoryItem,
   AgentMemoryListResponse,
+  ApprovalApprovePayload,
+  ApprovalAuditLogListResponse,
+  ApprovalDecisionResponse,
+  ApprovalPolicyCreatePayload,
+  ApprovalPolicyItem,
+  ApprovalPolicyListResponse,
+  ApprovalPolicyUpdatePayload,
+  ApprovalRejectPayload,
+  ApprovalRequestItem,
+  ApprovalRequestListResponse,
   DashboardStats,
   DatabaseHealthResponse,
   ExecutionEventsResponse,
@@ -16,6 +26,9 @@ import type {
   ExternalToolExecution,
   ExternalToolExecutionListResponse,
   ExternalToolListResponse,
+  GovernanceNotificationItem,
+  GovernanceNotificationListResponse,
+  GovernanceNotificationReadAllResponse,
   HealthResponse,
   KnowledgeDocumentDetail,
   KnowledgeDocumentListResponse,
@@ -834,4 +847,220 @@ export async function deleteExternalToolExecution(executionId: string): Promise<
   return apiRequest<void>(`/api/tools/executions/${executionId}`, {
     method: "DELETE",
   });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10 Governance API client helpers
+// ---------------------------------------------------------------------------
+
+export async function fetchGovernanceApprovals(
+  params: {
+    status?: string;
+    risk_level?: string;
+    entity_type?: string;
+    workflow_run_id?: string;
+    requested_by_agent?: string;
+    created_after?: string;
+    created_before?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<ApprovalRequestListResponse> {
+  return apiRequest<ApprovalRequestListResponse>(
+    "/api/governance/approvals",
+    { method: "GET", signal },
+    {
+      status: params.status,
+      risk_level: params.risk_level,
+      entity_type: params.entity_type,
+      workflow_run_id: params.workflow_run_id,
+      requested_by_agent: params.requested_by_agent,
+      created_after: params.created_after,
+      created_before: params.created_before,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchGovernanceApprovalDetail(
+  requestId: string,
+  signal?: AbortSignal
+): Promise<ApprovalRequestItem> {
+  return apiRequest<ApprovalRequestItem>(`/api/governance/approvals/${requestId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function approveGovernanceRequest(
+  requestId: string,
+  payload: ApprovalApprovePayload = {}
+): Promise<ApprovalDecisionResponse> {
+  return apiRequest<ApprovalDecisionResponse>(
+    `/api/governance/approvals/${requestId}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function rejectGovernanceRequest(
+  requestId: string,
+  payload: ApprovalRejectPayload = {}
+): Promise<ApprovalDecisionResponse> {
+  return apiRequest<ApprovalDecisionResponse>(
+    `/api/governance/approvals/${requestId}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchGovernanceApprovalAudit(
+  requestId: string,
+  params: { limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<ApprovalAuditLogListResponse> {
+  return apiRequest<ApprovalAuditLogListResponse>(
+    `/api/governance/approvals/${requestId}/audit`,
+    { method: "GET", signal },
+    { limit: params.limit, offset: params.offset }
+  );
+}
+
+export async function fetchGovernancePolicies(
+  params: {
+    include_system?: boolean;
+    scope_type?: string;
+    enabled?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<ApprovalPolicyListResponse> {
+  return apiRequest<ApprovalPolicyListResponse>(
+    "/api/governance/policies",
+    { method: "GET", signal },
+    {
+      include_system:
+        params.include_system !== undefined ? String(params.include_system) : undefined,
+      scope_type: params.scope_type,
+      enabled: params.enabled !== undefined ? String(params.enabled) : undefined,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchGovernancePolicyDetail(
+  policyId: string,
+  signal?: AbortSignal
+): Promise<ApprovalPolicyItem> {
+  return apiRequest<ApprovalPolicyItem>(`/api/governance/policies/${policyId}`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function createGovernancePolicy(
+  payload: ApprovalPolicyCreatePayload
+): Promise<ApprovalPolicyItem> {
+  return apiRequest<ApprovalPolicyItem>("/api/governance/policies", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateGovernancePolicy(
+  policyId: string,
+  payload: ApprovalPolicyUpdatePayload
+): Promise<ApprovalPolicyItem> {
+  return apiRequest<ApprovalPolicyItem>(`/api/governance/policies/${policyId}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchGovernanceAuditLogs(
+  params: {
+    approval_request_id?: string;
+    entity_type?: string;
+    entity_id?: string;
+    event_type?: string;
+    risk_level?: string;
+    created_after?: string;
+    created_before?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<ApprovalAuditLogListResponse> {
+  return apiRequest<ApprovalAuditLogListResponse>(
+    "/api/governance/audit",
+    { method: "GET", signal },
+    {
+      approval_request_id: params.approval_request_id,
+      entity_type: params.entity_type,
+      entity_id: params.entity_id,
+      event_type: params.event_type,
+      risk_level: params.risk_level,
+      created_after: params.created_after,
+      created_before: params.created_before,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchGovernanceNotifications(
+  params: {
+    unread_only?: boolean;
+    notification_type?: string;
+    severity?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<GovernanceNotificationListResponse> {
+  return apiRequest<GovernanceNotificationListResponse>(
+    "/api/governance/notifications",
+    { method: "GET", signal },
+    {
+      unread_only: params.unread_only ? "true" : undefined,
+      notification_type: params.notification_type,
+      severity: params.severity,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchGovernanceNotificationDetail(
+  notificationId: string,
+  signal?: AbortSignal
+): Promise<GovernanceNotificationItem> {
+  return apiRequest<GovernanceNotificationItem>(
+    `/api/governance/notifications/${notificationId}`,
+    { method: "GET", signal }
+  );
+}
+
+export async function markGovernanceNotificationRead(
+  notificationId: string
+): Promise<GovernanceNotificationItem> {
+  return apiRequest<GovernanceNotificationItem>(
+    `/api/governance/notifications/${notificationId}/read`,
+    { method: "POST" }
+  );
+}
+
+export async function markAllGovernanceNotificationsRead(): Promise<GovernanceNotificationReadAllResponse> {
+  return apiRequest<GovernanceNotificationReadAllResponse>(
+    "/api/governance/notifications/read-all",
+    { method: "POST" }
+  );
 }

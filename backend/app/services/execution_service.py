@@ -42,7 +42,13 @@ from ai_engine.tools import (  # noqa: E402
     redact_sensitive_text,
 )
 from app.core.config import get_settings  # noqa: E402
-from app.models.enums import ExecutionStatus, PlanStatus  # noqa: E402
+from app.models.enums import (  # noqa: E402
+    ApprovalEntityType,
+    ApprovalStatus,
+    ExecutionStatus,
+    PlanStatus,
+    RiskLevel,
+)
 from app.models.execution import (  # noqa: E402
     ExecutionEvent,
     ExecutionSession,
@@ -65,6 +71,11 @@ from app.schemas.execution import (  # noqa: E402
     ExecutionTaskOverride,
     ToolExecutionRecordRead,
 )
+from app.services.approval_policy_service import (  # noqa: E402
+    evaluate_approval_policy,
+    resolve_applicable_policy,
+)
+from app.services.approval_service import ApprovalService  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
@@ -74,6 +85,7 @@ from app.services.exceptions import (  # noqa: E402
     WorkflowSecurityConfigurationError,
 )
 from app.services.project_service import _get_owned_project_or_raise  # noqa: E402
+from app.services.risk_classifier import classify_action_risk  # noqa: E402
 from app.services.task_service import _get_owned_task_or_raise  # noqa: E402
 from app.services import tool_service  # noqa: E402
 
@@ -327,6 +339,76 @@ def _specs_require_restricted_tool_approval(
             if defn.requires_approval or defn.permission_level in {"WRITE", "DESTRUCTIVE"}:
                 return True
     return False
+
+
+def _build_execution_classifier_specs(
+    specs: list[ExecutionTaskSpec],
+    *,
+    agent: ExecutionAgent,
+) -> list[dict[str, object]]:
+    """Build resolved task specification descriptors for server-side risk classification."""
+    from ai_engine.execution import resolve_task_tool
+
+    descriptors: list[dict[str, object]] = []
+    for spec in specs:
+        tool_name, tool_args = resolve_task_tool(spec)
+        perm_level: str | None = None
+        req_app = bool(spec.requires_human_approval)
+        if tool_name in agent._tool_registry._tools:
+            meta = agent._tool_registry.get_tool_metadata(tool_name)
+            perm_level = meta.permission
+            req_app = req_app or bool(meta.requires_approval)
+        elif (
+            agent._external_tool_executor is not None
+            and tool_name in agent._external_tool_executor._registry._tools
+        ):
+            defn = agent._external_tool_executor._registry.get_entry(tool_name).definition
+            perm_level = defn.permission_level
+            req_app = req_app or bool(defn.requires_approval)
+        descriptors.append(
+            {
+                "task_id": spec.task_id,
+                "title": spec.title,
+                "tool_name": tool_name,
+                "tool_arguments": dict(tool_args),
+                "permission_level": perm_level,
+                "requires_human_approval": req_app,
+            }
+        )
+    return descriptors
+
+
+def _stage_execution_approval_request(
+    db: Session,
+    *,
+    execution: ExecutionSession,
+    specs: list[ExecutionTaskSpec],
+    granted_permissions: list[str] | set[str],
+    agent: ExecutionAgent,
+    spec_hash: str,
+    requested_by_agent: str = "execution_agent",
+    commit: bool = False,
+):
+    classifier_specs = _build_execution_classifier_specs(specs, agent=agent)
+    return ApprovalService.ensure_pending_request_for_entity(
+        db,
+        owner_id=execution.owner_id,
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        entity_id=execution.id,
+        requested_by_agent=requested_by_agent,
+        action_spec_hash=spec_hash,
+        redacted_payload={
+            "execution_id": str(execution.id),
+            "total_tasks": len(specs),
+            "granted_permissions": sorted({str(p).upper() for p in granted_permissions}),
+        },
+        task_specs=classifier_specs,
+        granted_permissions=granted_permissions,
+        retry_count=execution.retry_count,
+        task_count=len(specs),
+        requires_approval_hint=True,
+        commit=commit,
+    )
 
 
 def _require_execution_encryption_key() -> str:
@@ -722,8 +804,30 @@ def start_execution(
 
     execution_agent = agent or build_execution_agent_for_user(owner_id)
     granted_perms = list(dict.fromkeys(payload.granted_permissions))
-    # Never let initial /executions/start bypass approval for WRITE/DESTRUCTIVE/HITL tools via body flag
-    requires_restricted_approval = _specs_require_restricted_tool_approval(specs, agent=execution_agent)
+    classifier_specs = _build_execution_classifier_specs(specs, agent=execution_agent)
+    risk_assessment = classify_action_risk(
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        task_specs=classifier_specs,
+        granted_permissions=granted_perms,
+        retry_count=0,
+        task_count=len(specs),
+    )
+    explicit_policy = resolve_applicable_policy(db, owner_id=owner_id)
+    policy_eval = evaluate_approval_policy(
+        db,
+        owner_id=owner_id,
+        risk_assessment=risk_assessment,
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        granted_permissions=granted_perms,
+    )
+    policy_requires_hitl = explicit_policy is not None and policy_eval.requires_human_approval
+
+    # Never let initial /executions/start bypass approval for restricted WRITE/DESTRUCTIVE/HITL tools
+    # or explicit user-configured policy gates via body flag.
+    requires_restricted_approval = (
+        _specs_require_restricted_tool_approval(specs, agent=execution_agent)
+        or policy_requires_hitl
+    )
     effective_human_approved = (
         payload.human_approved
         if (allow_workflow_approved or not requires_restricted_approval)
@@ -793,6 +897,17 @@ def start_execution(
                 specs=specs,
                 attempt_number=1,
                 starting_event_seq=0,
+            )
+
+        if execution.status == ExecutionStatus.AWAITING_APPROVAL and not allow_workflow_approved:
+            _stage_execution_approval_request(
+                db,
+                execution=execution,
+                specs=specs,
+                granted_permissions=granted_perms,
+                agent=execution_agent,
+                spec_hash=spec_hash,
+                commit=False,
             )
 
         db.commit()
@@ -1027,6 +1142,22 @@ def cancel_execution(
             att.error_message = "Cancelled by user."
 
     try:
+        pending_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXECUTION_SESSION,
+            entity_id=execution.id,
+            statuses=(ApprovalStatus.PENDING,),
+        )
+        if pending_req is not None:
+            ApprovalService.cancel_request(
+                db,
+                request_id=pending_req.id,
+                owner_id=owner_id,
+                reason="Execution session cancelled by authenticated owner.",
+                now=now_utc,
+                commit=False,
+            )
         db.add(
             ExecutionEvent(
                 execution_id=execution.id,
@@ -1039,6 +1170,9 @@ def cancel_execution(
             )
         )
         db.commit()
+    except ConflictError:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         logger.warning("Failed to cancel execution %s: %s", execution_id, type(exc).__name__)
@@ -1048,119 +1182,20 @@ def cancel_execution(
     return _serialize_execution_session(refreshed)
 
 
-def retry_execution(
+def _run_staged_execution(
     db: Session,
-    execution_id: uuid.UUID,
     *,
-    owner_id: uuid.UUID,
-    payload: ExecutionRetryRequest | None = None,
-    agent: ExecutionAgent | None = None,
-    allow_workflow_approved: bool = False,
-    _from_explicit_approve: bool = False,
+    execution: ExecutionSession,
+    execution_agent: ExecutionAgent,
+    specs: list[ExecutionTaskSpec],
+    attempt_number: int,
+    add_retry_event: bool,
+    error_message: str,
 ) -> ExecutionSessionRead:
-    """Retry a FAILED or resume an AWAITING_APPROVAL / QUEUED execution respecting retry limits & approval binding."""
-    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
-    if execution.status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.CANCELLED):
-        raise ConflictError(
-            f"Execution '{execution_id}' in '{execution.status.value}' status cannot be retried."
-        )
-
-    execution_agent = agent or build_execution_agent_for_user(owner_id)
-    is_resuming_queued_or_approval = execution.status in (
-        ExecutionStatus.QUEUED,
-        ExecutionStatus.AWAITING_APPROVAL,
-    )
-    previous_status = execution.status
-
-    if execution.status == ExecutionStatus.FAILED:
-        budget_errors = execution_agent._validator.validate_retry_budget(
-            retry_count=execution.retry_count,
-            max_retries=execution.max_retries,
-        )
-        if budget_errors:
-            raise ConflictError("; ".join(budget_errors))
-        execution.retry_count += 1
-        attempt_number = execution.retry_count + 1
-    else:
-        attempt_number = execution.retry_count + 1
-
-    granted_perms = set(execution.granted_permissions_json or [])
-    previous_specs = _decrypt_execution_task_specs(execution)
-    previous_hash = _compute_execution_spec_hash(previous_specs, granted_perms)
-
-    overrides_supplied = bool(payload and payload.task_overrides)
-    if overrides_supplied:
-        assert payload is not None and payload.task_overrides is not None
-        specs = _apply_task_overrides(previous_specs, payload.task_overrides)
-        execution.task_specs_json = [
-            {**s.model_dump(), "tool_arguments": redact_sensitive_data(s.tool_arguments)}
-            for s in specs
-        ]
-        execution.encrypted_task_specs = _encrypt_execution_task_specs(
-            execution.id, owner_id, specs
-        )
-    else:
-        specs = previous_specs
-
-    new_hash = _compute_execution_spec_hash(specs, granted_perms)
-    specs_changed = overrides_supplied or (new_hash != previous_hash)
-    requires_restricted_approval = _specs_require_restricted_tool_approval(
-        specs, agent=execution_agent
-    )
-    any_task_requires_approval = requires_restricted_approval or any(
-        bool(s.requires_human_approval) for s in specs
-    )
-    prior_approval_matches = bool(
-        execution.human_approved
-        and execution.approved_spec_hash == new_hash
-        and not overrides_supplied
-    )
-
-    if allow_workflow_approved:
-        execution.human_approved = True
-        execution.approved_spec_hash = new_hash
-    elif _from_explicit_approve:
-        # POST /api/executions/{id}/approve explicitly binds approval to exact unedited staged specs
-        execution.human_approved = True
-        execution.approved_spec_hash = new_hash
-    elif specs_changed and requires_restricted_approval:
-        # Never inherit prior approval OR let /retry implicitly approve changed restricted specs
-        execution.human_approved = False
-        execution.approved_spec_hash = None
-    elif requires_restricted_approval:
-        if previous_status == ExecutionStatus.AWAITING_APPROVAL and not overrides_supplied:
-            # Explicit approval confirmation on already-paused AWAITING_APPROVAL execution
-            if payload and payload.human_approved is True:
-                execution.human_approved = True
-                execution.approved_spec_hash = new_hash
-            else:
-                execution.human_approved = False
-                execution.approved_spec_hash = None
-        else:
-            # Retrying a FAILED restricted execution only stays approved if exact approved_spec_hash matches
-            if prior_approval_matches:
-                execution.human_approved = True
-            else:
-                execution.human_approved = False
-                execution.approved_spec_hash = None
-    else:
-        # Safe READ / COMPUTE / TRANSFORM tools: preserve normal retry functionality
-        if specs_changed:
-            execution.approved_spec_hash = None
-        if payload and payload.human_approved is not None:
-            execution.human_approved = payload.human_approved
-
-    _validate_tool_specs_pre_flight(
-        specs,
-        agent=execution_agent,
-        granted_permissions=granted_perms,
-        human_approved=execution.human_approved,
-    )
-
+    """Persist outcome & commit transaction for a prepared execution run."""
     next_seq = max((ev.sequence_no for ev in execution.events), default=0)
-
     try:
-        if not is_resuming_queued_or_approval:
+        if add_retry_event:
             next_seq += 1
             db.add(
                 ExecutionEvent(
@@ -1185,13 +1220,202 @@ def retry_execution(
             starting_event_seq=next_seq,
         )
         db.commit()
+    except (ConflictError, ForbiddenError, WorkflowIntegrityError):
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.warning("Failed to retry execution %s: %s", execution_id, type(exc).__name__)
-        raise ServiceDatabaseError("Unable to retry execution session.") from exc
+        logger.warning("Failed to run execution %s: %s", execution.id, type(exc).__name__)
+        raise ServiceDatabaseError(error_message) from exc
+    except Exception:
+        db.rollback()
+        raise
 
-    refreshed = _get_owned_execution_or_raise(db, execution.id, owner_id)
+    refreshed = _get_owned_execution_or_raise(db, execution.id, execution.owner_id)
     return _serialize_execution_session(refreshed, agent=execution_agent)
+
+
+def retry_execution(
+    db: Session,
+    execution_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+    payload: ExecutionRetryRequest | None = None,
+    agent: ExecutionAgent | None = None,
+    allow_workflow_approved: bool = False,
+) -> ExecutionSessionRead:
+    """Retry a FAILED or QUEUED execution respecting retry limits & central approval binding.
+
+    Retry cannot bypass approval or reuse consumed/expired/rejected approvals.
+    """
+    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    if execution.status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.CANCELLED):
+        raise ConflictError(
+            f"Execution '{execution_id}' in '{execution.status.value}' status cannot be retried."
+        )
+
+    overrides_supplied = bool(payload and payload.task_overrides)
+
+    # Legacy compatibility: ExecutionView/Phase 6B calls /retry with {"human_approved": True} on
+    # AWAITING_APPROVAL with zero overrides -> route strictly through central approve_execution().
+    if execution.status == ExecutionStatus.AWAITING_APPROVAL:
+        if not overrides_supplied and payload is not None and payload.human_approved is True:
+            return approve_execution(db, execution_id, owner_id=owner_id, agent=agent)
+        if not overrides_supplied:
+            raise ConflictError(
+                "Execution is AWAITING_APPROVAL; retry cannot bypass explicit owner approval."
+            )
+
+    execution_agent = agent or build_execution_agent_for_user(owner_id)
+    is_resuming_queued_or_approval = execution.status in (
+        ExecutionStatus.QUEUED,
+        ExecutionStatus.AWAITING_APPROVAL,
+    )
+
+    if execution.status == ExecutionStatus.FAILED:
+        budget_errors = execution_agent._validator.validate_retry_budget(
+            retry_count=execution.retry_count,
+            max_retries=execution.max_retries,
+        )
+        if budget_errors:
+            raise ConflictError("; ".join(budget_errors))
+        execution.retry_count += 1
+        attempt_number = execution.retry_count + 1
+    else:
+        attempt_number = execution.retry_count + 1
+
+    granted_perms = set(execution.granted_permissions_json or [])
+    previous_specs = _decrypt_execution_task_specs(execution)
+    previous_hash = _compute_execution_spec_hash(previous_specs, granted_perms)
+
+    if overrides_supplied:
+        assert payload is not None and payload.task_overrides is not None
+        specs = _apply_task_overrides(previous_specs, payload.task_overrides)
+        execution.task_specs_json = [
+            {**s.model_dump(), "tool_arguments": redact_sensitive_data(s.tool_arguments)}
+            for s in specs
+        ]
+        execution.encrypted_task_specs = _encrypt_execution_task_specs(
+            execution.id, owner_id, specs
+        )
+    else:
+        specs = previous_specs
+
+    new_hash = _compute_execution_spec_hash(specs, granted_perms)
+    specs_changed = overrides_supplied or (new_hash != previous_hash)
+
+    requires_restricted_approval = _specs_require_restricted_tool_approval(
+        specs, agent=execution_agent
+    )
+    classifier_specs = _build_execution_classifier_specs(specs, agent=execution_agent)
+    risk_assessment = classify_action_risk(
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        task_specs=classifier_specs,
+        granted_permissions=granted_perms,
+        retry_count=execution.retry_count,
+        task_count=len(specs),
+        parameter_substituted=bool(
+            execution.human_approved and specs_changed and requires_restricted_approval
+        ),
+    )
+    explicit_policy = resolve_applicable_policy(db, owner_id=owner_id)
+    policy_eval = evaluate_approval_policy(
+        db,
+        owner_id=owner_id,
+        risk_assessment=risk_assessment,
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        granted_permissions=granted_perms,
+    )
+    any_task_requires_approval = (
+        requires_restricted_approval
+        or (explicit_policy is not None and policy_eval.requires_human_approval)
+    )
+
+    if allow_workflow_approved:
+        execution.human_approved = True
+        execution.approved_spec_hash = new_hash
+    elif any_task_requires_approval:
+        # Never allow /retry to implicitly approve restricted or gated tasks!
+        if specs_changed:
+            execution.human_approved = False
+            execution.approved_spec_hash = None
+            ApprovalService.invalidate_approvals_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.EXECUTION_SESSION,
+                entity_id=execution.id,
+                reason="Execution task specifications modified on retry; re-approval required.",
+                commit=False,
+            )
+            _stage_execution_approval_request(
+                db,
+                execution=execution,
+                specs=specs,
+                granted_permissions=granted_perms,
+                agent=execution_agent,
+                spec_hash=new_hash,
+                commit=False,
+            )
+        else:
+            latest_req = ApprovalService.find_latest_request_for_entity(
+                db,
+                owner_id=owner_id,
+                entity_type=ApprovalEntityType.EXECUTION_SESSION,
+                entity_id=execution.id,
+            )
+            if latest_req is not None and latest_req.status == ApprovalStatus.APPROVED and latest_req.consumed_at is None:
+                ApprovalService.consume_approved_request(
+                    db,
+                    request_id=latest_req.id,
+                    owner_id=owner_id,
+                    expected_action_spec_hash=new_hash,
+                    commit=False,
+                )
+                execution.human_approved = True
+                execution.approved_spec_hash = new_hash
+            else:
+                # Missing, PENDING, EXPIRED, REJECTED, CANCELLED, or already consumed approval cannot authorize retry!
+                execution.human_approved = False
+                execution.approved_spec_hash = None
+                if latest_req is not None and latest_req.status in (
+                    ApprovalStatus.REJECTED,
+                    ApprovalStatus.EXPIRED,
+                ):
+                    raise ConflictError(
+                        f"Execution approval request is '{latest_req.status.value}' and blocks retry."
+                    )
+                _stage_execution_approval_request(
+                    db,
+                    execution=execution,
+                    specs=specs,
+                    granted_permissions=granted_perms,
+                    agent=execution_agent,
+                    spec_hash=new_hash,
+                    commit=False,
+                )
+    else:
+        # Safe READ / COMPUTE / TRANSFORM tools: preserve normal retry functionality
+        if specs_changed:
+            execution.approved_spec_hash = None
+        if payload and payload.human_approved is not None:
+            execution.human_approved = payload.human_approved
+
+    _validate_tool_specs_pre_flight(
+        specs,
+        agent=execution_agent,
+        granted_permissions=granted_perms,
+        human_approved=execution.human_approved,
+    )
+
+    return _run_staged_execution(
+        db,
+        execution=execution,
+        execution_agent=execution_agent,
+        specs=specs,
+        attempt_number=attempt_number,
+        add_retry_event=not is_resuming_queued_or_approval,
+        error_message="Unable to retry execution session.",
+    )
 
 
 def approve_execution(
@@ -1201,8 +1425,9 @@ def approve_execution(
     owner_id: uuid.UUID,
     payload: ExecutionRetryRequest | None = None,
     agent: ExecutionAgent | None = None,
+    decision_comment: str | None = None,
 ) -> ExecutionSessionRead:
-    """Explicitly approve an AWAITING_APPROVAL execution session as its owner and run it."""
+    """Explicitly approve an AWAITING_APPROVAL execution session via central ApprovalService and execute."""
     execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
     if execution.status != ExecutionStatus.AWAITING_APPROVAL:
         raise ConflictError(
@@ -1214,15 +1439,148 @@ def approve_execution(
             status_code=422,
             detail="Cannot modify task_overrides inside /approve; apply overrides via /retry before approving.",
         )
-    approve_payload = ExecutionRetryRequest(human_approved=True, task_overrides=None)
-    return retry_execution(
+
+    execution_agent = agent or build_execution_agent_for_user(owner_id)
+    granted_perms = set(execution.granted_permissions_json or [])
+    specs = _decrypt_execution_task_specs(execution)
+    spec_hash = _compute_execution_spec_hash(specs, granted_perms)
+    now_utc = datetime.now(timezone.utc)
+
+    approval_req = ApprovalService.find_latest_request_for_entity(
         db,
-        execution_id,
         owner_id=owner_id,
-        payload=approve_payload,
-        agent=agent,
-        _from_explicit_approve=True,
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        entity_id=execution.id,
     )
+    if approval_req is None:
+        raise ConflictError(
+            f"Canonical approval request is missing for execution '{execution_id}'."
+        )
+
+    if approval_req.status == ApprovalStatus.PENDING and approval_req.expires_at is not None:
+        exp = _as_utc(approval_req.expires_at)
+        if exp is not None and now_utc >= exp:
+            ApprovalService.expire_overdue_requests(
+                db, owner_id=owner_id, now=now_utc, commit=True
+            )
+            raise ConflictError(
+                f"Approval request for execution '{execution_id}' has expired."
+            )
+
+    if approval_req.status == ApprovalStatus.APPROVED:
+        ApprovalService.consume_approved_request(
+            db,
+            request_id=approval_req.id,
+            owner_id=owner_id,
+            expected_action_spec_hash=spec_hash,
+            now=now_utc,
+            commit=False,
+        )
+    else:
+        ApprovalService.approve_request(
+            db,
+            request_id=approval_req.id,
+            owner_id=owner_id,
+            comment=decision_comment or "Approved execution session by authenticated owner.",
+            expected_action_spec_hash=spec_hash,
+            mark_consumed=True,
+            now=now_utc,
+            commit=False,
+        )
+
+    execution.human_approved = True
+    execution.approved_spec_hash = spec_hash
+    execution.approved_at = now_utc
+    execution.approved_by_user_id = owner_id
+    execution.approval_reason = approval_req.decision_comment
+
+    _validate_tool_specs_pre_flight(
+        specs,
+        agent=execution_agent,
+        granted_permissions=granted_perms,
+        human_approved=True,
+    )
+
+    return _run_staged_execution(
+        db,
+        execution=execution,
+        execution_agent=execution_agent,
+        specs=specs,
+        attempt_number=execution.retry_count + 1,
+        add_retry_event=False,
+        error_message="Unable to approve and run execution session.",
+    )
+
+
+def reject_execution(
+    db: Session,
+    execution_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+    reason: str | None = None,
+) -> ExecutionSessionRead:
+    """Reject an AWAITING_APPROVAL execution session atomically via central ApprovalService."""
+    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    if execution.status != ExecutionStatus.AWAITING_APPROVAL:
+        raise ConflictError(
+            f"Execution '{execution_id}' can only be rejected from AWAITING_APPROVAL "
+            f"(current status: {execution.status.value})."
+        )
+
+    next_seq = max((ev.sequence_no for ev in execution.events), default=0) + 1
+    now_utc = datetime.now(timezone.utc)
+    safe_reason = redact_sensitive_text(reason.strip()) if reason and reason.strip() else None
+
+    execution.status = ExecutionStatus.CANCELLED
+    execution.completed_at = now_utc
+    execution.error_message = safe_reason or "Execution request was rejected by owner."
+    execution.approval_reason = safe_reason
+    for att in execution.attempts:
+        if att.status in _ACTIVE_EXECUTION_STATUSES:
+            att.status = ExecutionStatus.CANCELLED
+            att.completed_at = now_utc
+            att.error_message = "Rejected by owner."
+
+    try:
+        pending_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.EXECUTION_SESSION,
+            entity_id=execution.id,
+            statuses=(ApprovalStatus.PENDING,),
+        )
+        if pending_req is not None:
+            ApprovalService.reject_request(
+                db,
+                request_id=pending_req.id,
+                owner_id=owner_id,
+                comment=safe_reason or "Rejected execution session by authenticated owner.",
+                now=now_utc,
+                commit=False,
+            )
+        db.add(
+            ExecutionEvent(
+                execution_id=execution.id,
+                attempt_id=None,
+                sequence_no=next_seq,
+                level="WARNING",
+                event_type="execution_rejected",
+                message=redact_sensitive_text(
+                    safe_reason or "Execution session rejected safely by authenticated owner."
+                ),
+                details_json={},
+            )
+        )
+        db.commit()
+    except ConflictError:
+        db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("Failed to reject execution %s: %s", execution_id, type(exc).__name__)
+        raise ServiceDatabaseError("Unable to reject execution session.") from exc
+
+    return _serialize_execution_session(_get_owned_execution_or_raise(db, execution.id, owner_id))
 
 
 def _ensure_execution_deletable(execution: ExecutionSession) -> None:

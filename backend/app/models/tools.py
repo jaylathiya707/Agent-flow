@@ -122,6 +122,7 @@ class ExternalToolExecution(Base, TimestampMixin):
         nullable=False,
     )
     arguments_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    encrypted_arguments: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)

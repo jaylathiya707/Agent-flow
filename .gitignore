@@ -29,3 +29,6 @@ frontend/.vite/
 .idea/
 .DS_Store
 Thumbs.db
+
+.env
+*.dump

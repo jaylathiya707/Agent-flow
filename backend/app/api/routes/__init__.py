@@ -3,6 +3,7 @@
 from app.api.routes.auth import router as auth_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.executions import router as executions_router
+from app.api.routes.governance import router as governance_router
 from app.api.routes.health import router as health_router
 from app.api.routes.memory import router as memory_router
 from app.api.routes.orchestration import router as orchestration_router
@@ -16,6 +17,7 @@ __all__ = [
     "auth_router",
     "dashboard_router",
     "executions_router",
+    "governance_router",
     "health_router",
     "memory_router",
     "orchestration_router",

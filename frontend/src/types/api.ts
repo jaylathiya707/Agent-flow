@@ -898,3 +898,174 @@ export interface ExternalToolExecutionListResponse {
   limit: number;
   offset: number;
 }
+
+export type RiskLevel = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export type ApprovalEntityType =
+  | "PLANNING_SESSION"
+  | "EXECUTION_SESSION"
+  | "WORKFLOW_PLAN"
+  | "WORKFLOW_TOOL"
+  | "EXTERNAL_TOOL";
+
+export type ApprovalStatus =
+  | "PENDING"
+  | "APPROVED"
+  | "REJECTED"
+  | "EXPIRED"
+  | "CANCELLED";
+
+export type ApprovalAuditEventType =
+  | "CREATED"
+  | "POLICY_EVALUATED"
+  | "APPROVED"
+  | "REJECTED"
+  | "EXPIRED"
+  | "CANCELLED"
+  | "CONSUMED"
+  | "HASH_MISMATCH_BLOCKED";
+
+export type GovernanceNotificationType =
+  | "APPROVAL_REQUIRED"
+  | "APPROVAL_EXPIRING_SOON"
+  | "APPROVAL_EXPIRED"
+  | "APPROVAL_DECIDED";
+
+export interface ApprovalRequestItem {
+  id: string;
+  owner_id: string;
+  entity_type: ApprovalEntityType;
+  entity_id: string;
+  workflow_run_id: string | null;
+  status: ApprovalStatus;
+  risk_level: RiskLevel;
+  risk_score: number;
+  risk_factors: string[];
+  policy_id: string | null;
+  policy_snapshot: Record<string, unknown>;
+  requested_by_agent: string;
+  action_spec_hash: string | null;
+  redacted_payload: Record<string, unknown>;
+  expires_at: string | null;
+  decided_by_user_id: string | null;
+  decision_comment: string | null;
+  decided_at: string | null;
+  consumed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApprovalRequestListResponse {
+  items: ApprovalRequestItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ApprovalApprovePayload {
+  comment?: string;
+}
+
+export interface ApprovalRejectPayload {
+  reason?: string;
+}
+
+export interface ApprovalDecisionResponse {
+  request: ApprovalRequestItem;
+  entity_type: ApprovalEntityType;
+  entity_id: string;
+  outcome_status: string;
+  detail: string;
+}
+
+export type PolicyScopeType = "GLOBAL" | "TOOL" | "ENTITY_TYPE";
+
+export interface ApprovalPolicyItem {
+  id: string;
+  owner_id: string | null;
+  is_system: boolean;
+  scope_type: string;
+  scope_key: string;
+  auto_approve_max_risk: RiskLevel;
+  require_comment_on_reject: boolean;
+  require_comment_on_critical_approve: boolean;
+  default_ttl_seconds: number;
+  enabled: boolean;
+  policy_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApprovalPolicyListResponse {
+  items: ApprovalPolicyItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ApprovalPolicyCreatePayload {
+  scope_type: PolicyScopeType;
+  scope_key: string;
+  auto_approve_max_risk: RiskLevel;
+  require_comment_on_reject: boolean;
+  require_comment_on_critical_approve: boolean;
+  default_ttl_seconds: number;
+  enabled: boolean;
+}
+
+export interface ApprovalPolicyUpdatePayload {
+  auto_approve_max_risk?: RiskLevel;
+  require_comment_on_reject?: boolean;
+  require_comment_on_critical_approve?: boolean;
+  default_ttl_seconds?: number;
+  enabled?: boolean;
+}
+
+export interface ApprovalAuditLogItem {
+  id: string;
+  owner_id: string;
+  approval_request_id: string | null;
+  entity_type: ApprovalEntityType;
+  entity_id: string;
+  event_type: ApprovalAuditEventType;
+  risk_level: RiskLevel;
+  action_spec_hash: string | null;
+  requested_by_agent: string;
+  decided_by_user_id: string | null;
+  decision_comment: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ApprovalAuditLogListResponse {
+  items: ApprovalAuditLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GovernanceNotificationItem {
+  id: string;
+  owner_id: string;
+  approval_request_id: string | null;
+  notification_type: GovernanceNotificationType;
+  severity: string;
+  title: string;
+  message: string;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface GovernanceNotificationListResponse {
+  items: GovernanceNotificationItem[];
+  total: number;
+  unread_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GovernanceNotificationReadAllResponse {
+  marked_count: number;
+  detail: string;
+}
