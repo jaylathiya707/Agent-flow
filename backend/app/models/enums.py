@@ -157,6 +157,51 @@ class GovernanceNotificationType(str, Enum):
     APPROVAL_DECIDED = "APPROVAL_DECIDED"
 
 
+class CircuitBreakerStatus(str, Enum):
+    """Adaptive dependency circuit-breaker states for Phase 11."""
+
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
+
+
+class ReliabilityComponent(str, Enum):
+    """Instrumented platform components for Phase 11 reliability metrics and alerts."""
+
+    WORKFLOW = "WORKFLOW"
+    EXECUTION = "EXECUTION"
+    TOOL = "TOOL"
+    LLM = "LLM"
+    GOVERNANCE = "GOVERNANCE"
+    API = "API"
+    SYSTEM = "SYSTEM"
+
+
+class FailureCategory(str, Enum):
+    """Standardized error taxonomy for Phase 11 monitoring and analytics."""
+
+    NONE = "NONE"
+    TRANSIENT = "TRANSIENT"
+    TIMEOUT = "TIMEOUT"
+    RATE_LIMIT = "RATE_LIMIT"
+    CIRCUIT_OPEN = "CIRCUIT_OPEN"
+    VALIDATION = "VALIDATION"
+    SECURITY = "SECURITY"
+    CONFIGURATION = "CONFIGURATION"
+    APPROVAL = "APPROVAL"
+    CANCELLED = "CANCELLED"
+    DATABASE = "DATABASE"
+    INTERNAL = "INTERNAL"
+
+
+class ReliabilityAlertSeverity(str, Enum):
+    """Severity tiers for Phase 11 reliability and SLO anomaly alerts."""
+
+    INFO = "INFO"
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

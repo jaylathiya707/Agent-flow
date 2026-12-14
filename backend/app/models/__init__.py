@@ -25,13 +25,17 @@ from app.models.enums import (
     ApprovalAuditEventType,
     ApprovalEntityType,
     ApprovalStatus,
+    CircuitBreakerStatus,
     DocumentStatus,
     ExecutionStatus,
     ExternalToolExecutionStatus,
+    FailureCategory,
     GovernanceNotificationType,
     MemoryScope,
     PlanStatus,
     PlanValidationStatus,
+    ReliabilityAlertSeverity,
+    ReliabilityComponent,
     ResearchValidationStatus,
     RiskLevel,
     TaskPriority,
@@ -61,6 +65,11 @@ from app.models.planner import (
 )
 from app.models.project import Project
 from app.models.refresh_session import RefreshSession
+from app.models.reliability import (
+    CircuitBreakerState,
+    ReliabilityAlert,
+    ReliabilityMetricEvent,
+)
 from app.models.research import ResearchReport
 from app.models.task import Task
 from app.models.user import User
@@ -87,6 +96,8 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalStatus",
     "Base",
+    "CircuitBreakerState",
+    "CircuitBreakerStatus",
     "DocumentChunk",
     "DocumentStatus",
     "ExecutionEvent",
@@ -96,6 +107,7 @@ __all__ = [
     "ExternalToolConfig",
     "ExternalToolExecution",
     "ExternalToolExecutionStatus",
+    "FailureCategory",
     "GovernanceNotification",
     "GovernanceNotificationType",
     "KnowledgeDocument",
@@ -109,6 +121,10 @@ __all__ = [
     "PlanningTaskDependency",
     "Project",
     "RefreshSession",
+    "ReliabilityAlert",
+    "ReliabilityAlertSeverity",
+    "ReliabilityComponent",
+    "ReliabilityMetricEvent",
     "ResearchReport",
     "ResearchValidationStatus",
     "RiskLevel",

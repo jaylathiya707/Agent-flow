@@ -10,6 +10,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
@@ -44,6 +45,32 @@ class ExecutionSession(Base, TimestampMixin):
     """Top-level persistent execution run for an approved plan or authorized project tasks."""
 
     __tablename__ = "execution_sessions"
+    __table_args__ = (
+        Index(
+            "ix_execution_sessions_active_plan_unique",
+            "owner_id",
+            "planning_session_id",
+            unique=True,
+            sqlite_where=text(
+                "planning_session_id IS NOT NULL AND status IN ('QUEUED', 'RUNNING', 'AWAITING_APPROVAL')"
+            ),
+            postgresql_where=text(
+                "planning_session_id IS NOT NULL AND status IN ('QUEUED', 'RUNNING', 'AWAITING_APPROVAL')"
+            ),
+        ),
+        Index(
+            "ix_execution_sessions_active_task_unique",
+            "owner_id",
+            "task_id",
+            unique=True,
+            sqlite_where=text(
+                "task_id IS NOT NULL AND planning_session_id IS NULL AND status IN ('QUEUED', 'RUNNING', 'AWAITING_APPROVAL')"
+            ),
+            postgresql_where=text(
+                "task_id IS NOT NULL AND planning_session_id IS NULL AND status IN ('QUEUED', 'RUNNING', 'AWAITING_APPROVAL')"
+            ),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -158,6 +185,23 @@ class ExecutionSession(Base, TimestampMixin):
     )
     error_message: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True,
+    )
+    error_code: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    duration_ms: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+    claim_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
         nullable=True,
     )
 

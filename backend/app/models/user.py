@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from app.models.planner import PlanningSession
     from app.models.project import Project
     from app.models.refresh_session import RefreshSession
+    from app.models.reliability import ReliabilityAlert, ReliabilityMetricEvent
     from app.models.research import ResearchReport
     from app.models.task import Task
     from app.models.tools import ExternalToolConfig, ExternalToolExecution
@@ -122,6 +123,16 @@ class User(Base, TimestampMixin):
     )
     governance_notifications: Mapped[list["GovernanceNotification"]] = relationship(
         foreign_keys="GovernanceNotification.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    reliability_metric_events: Mapped[list["ReliabilityMetricEvent"]] = relationship(
+        foreign_keys="ReliabilityMetricEvent.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    reliability_alerts: Mapped[list["ReliabilityAlert"]] = relationship(
+        foreign_keys="ReliabilityAlert.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )

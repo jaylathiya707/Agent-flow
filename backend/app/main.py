@@ -19,6 +19,10 @@ from app.api.routes import (
     tools_router,
 )
 from app.core.config import get_settings
+from app.core.observability import (
+    CorrelationIdASGIMiddleware,
+    install_secret_redacting_filter,
+)
 from app.services.exceptions import (
     AuthConfigurationError,
     AuthenticationError,
@@ -32,11 +36,19 @@ from app.services.exceptions import (
 )
 
 
+class _CorrelationFastAPI(FastAPI):
+    """FastAPI subclass wrapping the full middleware stack (including ServerErrorMiddleware)."""
+
+    def build_middleware_stack(self):  # type: ignore[override]
+        return CorrelationIdASGIMiddleware(super().build_middleware_stack())
+
+
 def create_app() -> FastAPI:
     """Create and configure the AgentFlow FastAPI application."""
     settings = get_settings()
+    install_secret_redacting_filter()
 
-    application = FastAPI(
+    application = _CorrelationFastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description=(

@@ -10,6 +10,7 @@ from sqlalchemy import (
     Enum as SqlEnum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
@@ -63,6 +64,17 @@ class ExternalToolExecution(Base, TimestampMixin):
     """Persistent audit & HITL approval record for Phase 9 external tool invocations."""
 
     __tablename__ = "external_tool_executions"
+    __table_args__ = (
+        Index(
+            "uq_external_tool_executions_owner_tool_idempotency",
+            "owner_id",
+            "tool_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
