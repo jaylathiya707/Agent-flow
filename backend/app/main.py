@@ -14,6 +14,7 @@ from app.api.routes import (
     orchestration_router,
     planner_router,
     projects_router,
+    reliability_router,
     research_router,
     tasks_router,
     tools_router,
@@ -169,6 +170,7 @@ def create_app() -> FastAPI:
     application.include_router(memory_router, prefix=settings.api_prefix)
     application.include_router(tools_router, prefix=settings.api_prefix)
     application.include_router(governance_router, prefix=settings.api_prefix)
+    application.include_router(reliability_router, prefix=settings.api_prefix)
     return application
 
 

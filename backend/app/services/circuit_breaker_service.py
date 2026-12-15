@@ -4,7 +4,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import TypeVar
+import uuid
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -19,6 +21,7 @@ from app.models.enums import (
     ReliabilityComponent,
 )
 from app.models.reliability import CircuitBreakerState, sanitize_reliability_text
+from app.services.exceptions import ResourceNotFoundError
 from app.services.reliability_telemetry import (
     classify_failure_category,
     record_event_with_factory,
@@ -28,6 +31,8 @@ from app.services.reliability_telemetry import (
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_SERVICE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,99}$")
+_SECRET_KEY_MARKERS: tuple[str, ...] = ("sk-", "bearer", "password", "secret", "token=", "aes256gcm")
 
 
 def _now_utc() -> datetime:
@@ -97,11 +102,95 @@ class CircuitBreakerService:
         self._component = component
 
     @staticmethod
+    def validate_service_key(service_key: str) -> str:
+        """Validate an externally supplied circuit-breaker service_key against safe format rules."""
+        raw = (service_key or "").strip()
+        if not raw or len(raw) > 100 or ".." in raw:
+            raise ValueError("Invalid circuit breaker service_key format.")
+        if not _SERVICE_KEY_RE.match(raw):
+            raise ValueError("Circuit breaker service_key contains unsupported characters.")
+        lowered = raw.lower()
+        if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
+            raise ValueError("Circuit breaker service_key cannot contain secret-like tokens.")
+        return sanitize_reliability_text(raw)[:100]
+
+    @staticmethod
     def _normalize_service_key(service_key: str) -> str:
         cleaned = sanitize_reliability_text(service_key).strip()[:100]
         if not cleaned:
             raise ValueError("Circuit breaker service_key cannot be empty.")
         return cleaned
+
+    def reset_circuit_breaker(
+        self,
+        service_key: str,
+        *,
+        actor_user_id: uuid.UUID,
+        reason: str | None = None,
+    ) -> tuple[CircuitBreakerState, CircuitBreakerStatus]:
+        """Atomically reset an existing circuit breaker to CLOSED and record an operational event."""
+        key = self.validate_service_key(service_key)
+        now_utc = _as_utc(self._now_fn()) or _now_utc()
+        safe_reason = sanitize_reliability_text(reason or "").strip()[:500] or None
+
+        try:
+            with self._session_factory() as db:
+                stmt = select(CircuitBreakerState).where(CircuitBreakerState.service_key == key)
+                if _uses_row_lock(db):
+                    stmt = stmt.with_for_update()
+                existing = db.scalar(stmt)
+                if existing is None:
+                    raise ResourceNotFoundError(f"Circuit breaker '{key}' was not found.")
+
+                prev_state = self._coerce_status(existing.state) or CircuitBreakerStatus.OPEN
+                res = db.execute(
+                    update(CircuitBreakerState)
+                    .where(CircuitBreakerState.service_key == key)
+                    .values(
+                        state=CircuitBreakerStatus.CLOSED,
+                        failure_count=0,
+                        success_count=0,
+                        last_error_code=None,
+                        opened_at=None,
+                        next_retry_at=None,
+                        updated_at=now_utc,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount != 1:
+                    db.rollback()
+                    raise ResourceNotFoundError(f"Circuit breaker '{key}' was not found.")
+
+                record_reliability_event(
+                    db,
+                    owner_id=actor_user_id,
+                    component=self._component,
+                    operation=f"circuit:{key}",
+                    status="RESET",
+                    failure_category=FailureCategory.NONE,
+                    metadata={
+                        "service_key": key,
+                        "previous_state": prev_state.value,
+                        "reset_by_user_id": str(actor_user_id),
+                        **({"reason": safe_reason} if safe_reason else {}),
+                    },
+                    commit=False,
+                )
+                db.commit()
+                db.expire_all()
+                refreshed = db.scalar(
+                    select(CircuitBreakerState).where(CircuitBreakerState.service_key == key)
+                )
+                assert refreshed is not None
+                return refreshed, prev_state
+        except (ResourceNotFoundError, ValueError):
+            raise
+        except SQLAlchemyError as exc:
+            logger.warning("Circuit breaker reset DB error for '%s': %s", key, type(exc).__name__)
+            raise CircuitBreakerOpenError(
+                f"Failed resetting circuit breaker '{key}'.",
+                service_key=key,
+            ) from exc
 
     def _get_or_create_row(self, db: Session, service_key: str, *, for_update: bool = False) -> CircuitBreakerState:
         stmt = select(CircuitBreakerState).where(CircuitBreakerState.service_key == service_key)

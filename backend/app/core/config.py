@@ -204,6 +204,14 @@ class Settings(BaseSettings):
             "WORKFLOW_ENCRYPTION_KEY",
         ),
     )
+    # Phase 11 operational authorization allowlist for system circuit-breaker controls
+    reliability_admin_emails: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            "AGENTFLOW_RELIABILITY_ADMIN_EMAILS",
+            "RELIABILITY_ADMIN_EMAILS",
+        ),
+    )
 
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT_ENV,
@@ -229,13 +237,25 @@ class Settings(BaseSettings):
             file_secret_settings,
         )
 
-    @field_validator("cors_origins", "http_tool_allowed_hosts", mode="before")
+    @field_validator(
+        "cors_origins",
+        "http_tool_allowed_hosts",
+        "reliability_admin_emails",
+        mode="before",
+    )
     @classmethod
     def parse_cors_origins(cls, value: str | list[str]) -> list[str]:
-        """Support comma-separated origins/hosts in environment variables."""
+        """Support comma-separated origins/hosts/emails in environment variables."""
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value or []
+
+    def is_reliability_admin(self, email: str | None) -> bool:
+        """Return True only when the normalized email matches the configured admin allowlist."""
+        if not email or not self.reliability_admin_emails:
+            return False
+        normalized = email.strip().lower()
+        return any(item.strip().lower() == normalized for item in self.reliability_admin_emails if item.strip())
 
     @field_validator("http_tool_allowed_ports", mode="before")
     @classmethod

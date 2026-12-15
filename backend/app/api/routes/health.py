@@ -7,8 +7,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from app.core.config import get_settings
-from app.db.health import check_database_health
-from app.schemas.health import DatabaseHealthResponse, HealthResponse
+from app.db.health import check_database_health, check_readiness
+from app.schemas.health import DatabaseHealthResponse, HealthResponse, ReadinessResponse
 
 router = APIRouter(tags=["health"])
 
@@ -54,3 +54,25 @@ def database_health_check() -> DatabaseHealthResponse | JSONResponse:
             content=jsonable_encoder(payload),
         )
     return payload
+
+
+@router.get(
+    "/health/readiness",
+    response_model=ReadinessResponse,
+    summary="Deep application and reliability readiness check",
+    responses={
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "model": ReadinessResponse,
+            "description": "Application is not ready (database, migration parity, or reliability schema unavailable).",
+        }
+    },
+)
+def readiness_check() -> ReadinessResponse | JSONResponse:
+    """Verify DB connectivity, Alembic parity, required reliability tables, pool health, and stalled runs."""
+    result = check_readiness()
+    if not result.ready:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=jsonable_encoder(result),
+        )
+    return result
