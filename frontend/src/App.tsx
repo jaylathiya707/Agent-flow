@@ -10,6 +10,7 @@ import { OrchestrationView } from "./components/OrchestrationView";
 import { PlannerView } from "./components/PlannerView";
 import { ProjectModal } from "./components/ProjectModal";
 import { ProjectsView } from "./components/ProjectsView";
+import { ReliabilityView } from "./components/ReliabilityView";
 import { ResearchView } from "./components/ResearchView";
 import { TaskModal } from "./components/TaskModal";
 import { TasksView } from "./components/TasksView";
@@ -130,7 +131,41 @@ type ActiveTab =
   | "workflows"
   | "knowledge"
   | "tools"
-  | "governance";
+  | "governance"
+  | "reliability";
+
+const VALID_TABS: ReadonlySet<string> = new Set([
+  "dashboard",
+  "projects",
+  "tasks",
+  "research",
+  "planner",
+  "executions",
+  "workflows",
+  "knowledge",
+  "tools",
+  "governance",
+  "reliability",
+]);
+
+function resolveTabFromLocation(): ActiveTab {
+  if (typeof window === "undefined") {
+    return "dashboard";
+  }
+  const hashTab = window.location.hash.replace(/^#\/?/, "").trim().toLowerCase();
+  if (VALID_TABS.has(hashTab)) {
+    return hashTab as ActiveTab;
+  }
+  const pathTab = window.location.pathname.replace(/^\/+|\/+$/g, "").trim().toLowerCase();
+  if (VALID_TABS.has(pathTab)) {
+    return pathTab as ActiveTab;
+  }
+  const queryTab = new URLSearchParams(window.location.search).get("tab")?.trim().toLowerCase() ?? "";
+  if (VALID_TABS.has(queryTab)) {
+    return queryTab as ActiveTab;
+  }
+  return "dashboard";
+}
 
 interface NotificationState {
   type: "success" | "error";
@@ -148,8 +183,31 @@ export function App() {
     text: string;
   } | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>("dashboard");
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => resolveTabFromLocation());
   const [notification, setNotification] = useState<NotificationState | null>(null);
+
+  useEffect(() => {
+    const syncFromHash = () => {
+      const next = resolveTabFromLocation();
+      setActiveTab((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("hashchange", syncFromHash);
+    window.addEventListener("popstate", syncFromHash);
+    return () => {
+      window.removeEventListener("hashchange", syncFromHash);
+      window.removeEventListener("popstate", syncFromHash);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const targetHash = `#${activeTab}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${targetHash}`);
+    }
+  }, [activeTab]);
 
   // Health state
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -1625,6 +1683,7 @@ export function App() {
                   { id: "knowledge", label: "Knowledge & Memory" },
                   { id: "tools", label: "External Tools" },
                   { id: "governance", label: "Governance" },
+                  { id: "reliability", label: "Reliability" },
                 ] as const
               ).map((item) => (
                 <button
@@ -1990,6 +2049,8 @@ export function App() {
             onUnreadCountChange={setGovernanceUnreadCount}
           />
         )}
+
+        {activeTab === "reliability" && <ReliabilityView onNotify={notify} />}
       </main>
 
       {/* Footer */}

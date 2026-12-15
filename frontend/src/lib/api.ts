@@ -12,6 +12,9 @@ import type {
   ApprovalRejectPayload,
   ApprovalRequestItem,
   ApprovalRequestListResponse,
+  CircuitBreakerListResponse,
+  CircuitBreakerResetPayload,
+  CircuitBreakerResetResponse,
   DashboardStats,
   DatabaseHealthResponse,
   ExecutionEventsResponse,
@@ -26,6 +29,7 @@ import type {
   ExternalToolExecution,
   ExternalToolExecutionListResponse,
   ExternalToolListResponse,
+  FailureAnalyticsListResponse,
   GovernanceNotificationItem,
   GovernanceNotificationListResponse,
   GovernanceNotificationReadAllResponse,
@@ -36,6 +40,7 @@ import type {
   MemoryCapabilities,
   MemoryScope,
   MemorySearchResponse,
+  MetricsInterval,
   PlanApprovePayload,
   PlanApproveResponse,
   PlanStatus,
@@ -49,10 +54,18 @@ import type {
   ProjectListResponse,
   ProjectUpdatePayload,
   RAGRetrieveResponse,
+  ReadinessResponse,
   RegisterPayload,
+  ReliabilityAlertAcknowledgeResponse,
+  ReliabilityAlertListResponse,
+  ReliabilityMetricsResponse,
+  ReliabilityOverviewResponse,
   ResearchGeneratePayload,
   ResearchHistoryResponse,
   ResearchReport,
+  StaleExecutionListResponse,
+  StaleExecutionRecoverPayload,
+  StaleExecutionRecoverResponse,
   Task,
   TaskCreatePayload,
   TaskListResponse,
@@ -70,7 +83,7 @@ import type {
 
 export type { HealthResponse } from "../types/api";
 
-const configuredBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+const configuredBaseUrl = (import.meta.env?.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
 
 // Access token is kept strictly in memory (never localStorage or sessionStorage).
 let inMemoryAccessToken: string | null = null;
@@ -1061,6 +1074,171 @@ export async function markGovernanceNotificationRead(
 export async function markAllGovernanceNotificationsRead(): Promise<GovernanceNotificationReadAllResponse> {
   return apiRequest<GovernanceNotificationReadAllResponse>(
     "/api/governance/notifications/read-all",
+    { method: "POST" }
+  );
+}
+
+// Phase 11 Reliability & Readiness APIs
+
+export async function fetchReadinessStatus(signal?: AbortSignal): Promise<ReadinessResponse> {
+  const response = await fetch(buildApiUrl("/api/health/readiness"), {
+    method: "GET",
+    credentials: "include",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (response.status === 200 || response.status === 503) {
+    return (await response.json()) as ReadinessResponse;
+  }
+  throw new Error(await parseErrorMessage(response));
+}
+
+export async function fetchReliabilityOverview(
+  params: { start_date?: string; end_date?: string } = {},
+  signal?: AbortSignal
+): Promise<ReliabilityOverviewResponse> {
+  return apiRequest<ReliabilityOverviewResponse>(
+    "/api/reliability/overview",
+    { method: "GET", signal },
+    {
+      start_date: params.start_date,
+      end_date: params.end_date,
+    }
+  );
+}
+
+export async function fetchReliabilityMetrics(
+  params: {
+    start_date?: string;
+    end_date?: string;
+    component?: string;
+    operation?: string;
+    status?: string;
+    interval?: MetricsInterval;
+  } = {},
+  signal?: AbortSignal
+): Promise<ReliabilityMetricsResponse> {
+  return apiRequest<ReliabilityMetricsResponse>(
+    "/api/reliability/metrics",
+    { method: "GET", signal },
+    {
+      start_date: params.start_date,
+      end_date: params.end_date,
+      component: params.component,
+      operation: params.operation,
+      status: params.status,
+      interval: params.interval,
+    }
+  );
+}
+
+export async function fetchReliabilityFailures(
+  params: {
+    failure_category?: string;
+    component?: string;
+    operation?: string;
+    error_code?: string;
+    start_date?: string;
+    end_date?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<FailureAnalyticsListResponse> {
+  return apiRequest<FailureAnalyticsListResponse>(
+    "/api/reliability/failures",
+    { method: "GET", signal },
+    {
+      failure_category: params.failure_category,
+      component: params.component,
+      operation: params.operation,
+      error_code: params.error_code,
+      start_date: params.start_date,
+      end_date: params.end_date,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function fetchCircuitBreakers(
+  signal?: AbortSignal
+): Promise<CircuitBreakerListResponse> {
+  return apiRequest<CircuitBreakerListResponse>("/api/reliability/circuit-breakers", {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function resetCircuitBreaker(
+  serviceKey: string,
+  payload?: CircuitBreakerResetPayload
+): Promise<CircuitBreakerResetResponse> {
+  return apiRequest<CircuitBreakerResetResponse>(
+    `/api/reliability/circuit-breakers/${encodeURIComponent(serviceKey)}/reset`,
+    {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    }
+  );
+}
+
+export async function fetchStaleExecutions(
+  params: { limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<StaleExecutionListResponse> {
+  return apiRequest<StaleExecutionListResponse>(
+    "/api/reliability/stale-executions",
+    { method: "GET", signal },
+    {
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function recoverStaleExecution(
+  executionId: string,
+  payload: StaleExecutionRecoverPayload
+): Promise<StaleExecutionRecoverResponse> {
+  return apiRequest<StaleExecutionRecoverResponse>(
+    `/api/reliability/stale-executions/${encodeURIComponent(executionId)}/recover`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchReliabilityAlerts(
+  params: {
+    severity?: string;
+    component?: string;
+    is_acknowledged?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal
+): Promise<ReliabilityAlertListResponse> {
+  return apiRequest<ReliabilityAlertListResponse>(
+    "/api/reliability/alerts",
+    { method: "GET", signal },
+    {
+      severity: params.severity,
+      component: params.component,
+      is_acknowledged:
+        params.is_acknowledged !== undefined ? String(params.is_acknowledged) : undefined,
+      limit: params.limit,
+      offset: params.offset,
+    }
+  );
+}
+
+export async function acknowledgeReliabilityAlert(
+  alertId: string
+): Promise<ReliabilityAlertAcknowledgeResponse> {
+  return apiRequest<ReliabilityAlertAcknowledgeResponse>(
+    `/api/reliability/alerts/${encodeURIComponent(alertId)}/acknowledge`,
     { method: "POST" }
   );
 }

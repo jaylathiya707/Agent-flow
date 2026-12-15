@@ -15,6 +15,21 @@ export interface DatabaseHealthResponse {
   timestamp: string;
 }
 
+export interface ReadinessCheckItem {
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+  latency_ms: number | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface ReadinessResponse {
+  status: "ready" | "not_ready";
+  ready: boolean;
+  timestamp: string;
+  checks: ReadinessCheckItem[];
+}
+
 export interface User {
   id: string;
   email: string;
@@ -1068,4 +1083,199 @@ export interface GovernanceNotificationListResponse {
 export interface GovernanceNotificationReadAllResponse {
   marked_count: number;
   detail: string;
+}
+
+// Phase 11 Reliability & Monitoring Types
+
+export type ReliabilityComponent =
+  | "WORKFLOW"
+  | "EXECUTION"
+  | "TOOL"
+  | "LLM"
+  | "GOVERNANCE"
+  | "API"
+  | "SYSTEM";
+
+export type FailureCategory =
+  | "NONE"
+  | "TRANSIENT"
+  | "TIMEOUT"
+  | "RATE_LIMIT"
+  | "CIRCUIT_OPEN"
+  | "VALIDATION"
+  | "SECURITY"
+  | "CONFIGURATION"
+  | "APPROVAL"
+  | "CANCELLED"
+  | "DATABASE"
+  | "INTERNAL";
+
+export type CircuitBreakerStatus = "CLOSED" | "OPEN" | "HALF_OPEN";
+export type ReliabilityAlertSeverity = "INFO" | "WARNING" | "CRITICAL";
+export type MetricsInterval = "hour" | "day";
+
+export interface ReliabilityOverviewResponse {
+  start_date: string | null;
+  end_date: string | null;
+  total_executions: number;
+  successful_executions: number;
+  failed_executions: number;
+  running_executions: number;
+  stale_executions: number;
+  success_rate: number;
+  avg_execution_duration_ms: number;
+  total_reliability_events: number;
+  open_circuit_breakers: number;
+  unacknowledged_alerts: number;
+  recent_failure_count: number;
+  generated_at: string;
+}
+
+export interface ReliabilityMetricBucket {
+  bucket_start: string;
+  total_requests: number;
+  success_count: number;
+  failure_count: number;
+  success_rate: number;
+  average_duration_ms: number;
+}
+
+export interface ReliabilityMetricsResponse {
+  start_date: string;
+  end_date: string;
+  interval: MetricsInterval;
+  component: ReliabilityComponent | null;
+  operation: string | null;
+  status: string | null;
+  total_requests: number;
+  success_count: number;
+  failure_count: number;
+  success_rate: number;
+  average_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  p99_duration_ms: number;
+  buckets: ReliabilityMetricBucket[];
+}
+
+export interface FailureAnalyticsItem {
+  failure_category: FailureCategory;
+  component: ReliabilityComponent;
+  operation: string;
+  error_code: string;
+  occurrence_count: number;
+  latest_occurrence: string;
+  related_entity_id: string | null;
+  max_retry_attempt: number;
+  avg_retry_attempt: number;
+}
+
+export interface FailureAnalyticsListResponse {
+  items: FailureAnalyticsItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CircuitBreakerStateItem {
+  service_key: string;
+  state: CircuitBreakerStatus;
+  failure_count: number;
+  success_count: number;
+  last_error_code: string | null;
+  last_failure_at: string | null;
+  opened_at: string | null;
+  next_retry_at: string | null;
+  updated_at: string;
+}
+
+export interface CircuitBreakerListResponse {
+  items: CircuitBreakerStateItem[];
+  total: number;
+}
+
+export interface CircuitBreakerResetPayload {
+  reason?: string;
+}
+
+export interface CircuitBreakerResetResponse {
+  circuit_breaker: CircuitBreakerStateItem;
+  previous_state: CircuitBreakerStatus;
+  reset_by_user_id: string;
+  reset_at: string;
+  message: string;
+}
+
+export interface StaleExecutionTaskSummary {
+  title: string;
+  tool_name: string | null;
+  execution_order: number;
+}
+
+export interface StaleExecutionItem {
+  execution_id: string;
+  project_id: string;
+  planning_session_id: string | null;
+  task_id: string | null;
+  status: ExecutionStatus;
+  total_tasks: number;
+  completed_tasks: number;
+  tasks: StaleExecutionTaskSummary[];
+  last_activity_at: string;
+  claim_expires_at: string | null;
+  duration_ms: number | null;
+  error_code: string | null;
+  cancel_requested: boolean;
+  recovery_eligible: boolean;
+  recovery_reason: string;
+}
+
+export interface StaleExecutionListResponse {
+  items: StaleExecutionItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface StaleExecutionRecoverPayload {
+  resume: boolean;
+}
+
+export interface StaleExecutionRecoverResponse {
+  execution_id: string;
+  previous_status: ExecutionStatus;
+  recovered_status: ExecutionStatus;
+  completed_tasks: number;
+  total_tasks: number;
+  error_code: string | null;
+  recovered: boolean;
+  message: string;
+  execution: ExecutionSession;
+}
+
+export interface ReliabilityAlertItem {
+  id: string;
+  owner_id: string | null;
+  alert_type: string;
+  severity: ReliabilityAlertSeverity;
+  component: ReliabilityComponent;
+  title: string;
+  message: string;
+  is_acknowledged: boolean;
+  acknowledged_at: string | null;
+  created_at: string;
+}
+
+export interface ReliabilityAlertListResponse {
+  items: ReliabilityAlertItem[];
+  total: number;
+  unacknowledged_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ReliabilityAlertAcknowledgeResponse {
+  alert: ReliabilityAlertItem;
+  acknowledged: boolean;
+  message: string;
 }

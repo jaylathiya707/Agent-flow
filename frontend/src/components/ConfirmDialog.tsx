@@ -3,6 +3,8 @@ interface ConfirmDialogProps {
   title: string;
   message: string;
   confirmLabel?: string;
+  submittingLabel?: string;
+  tone?: "danger" | "warning" | "primary";
   submitting?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -13,6 +15,8 @@ export function ConfirmDialog({
   title,
   message,
   confirmLabel = "Delete",
+  submittingLabel = "Deleting...",
+  tone = "danger",
   submitting = false,
   onConfirm,
   onCancel,
@@ -20,6 +24,13 @@ export function ConfirmDialog({
   if (!open) {
     return null;
   }
+
+  const confirmBtnClass =
+    tone === "primary"
+      ? "bg-indigo-600 hover:bg-indigo-500"
+      : tone === "warning"
+        ? "bg-amber-600 hover:bg-amber-500"
+        : "bg-rose-600 hover:bg-rose-500";
 
   return (
     <div
@@ -49,9 +60,9 @@ export function ConfirmDialog({
             type="button"
             onClick={onConfirm}
             disabled={submitting}
-            className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+            className={`rounded-lg px-4 py-2 text-sm font-medium text-white disabled:opacity-50 cursor-pointer ${confirmBtnClass}`}
           >
-            {submitting ? "Deleting..." : confirmLabel}
+            {submitting ? submittingLabel : confirmLabel}
           </button>
         </div>
       </div>
