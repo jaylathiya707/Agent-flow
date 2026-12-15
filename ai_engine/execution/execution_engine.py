@@ -87,6 +87,8 @@ class ExecutionEngine:
         granted_permissions: set[str],
         human_approved: bool = False,
         should_cancel: Callable[[], bool] | None = None,
+        prior_completed_tasks: dict[int, dict[str, Any]] | None = None,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> ExecutionEngineResult:
         """Execute validated tasks deterministically and capture attempts, logs, and outputs."""
         sorted_tasks = sorted(tasks, key=lambda t: t.execution_order)
@@ -125,6 +127,7 @@ class ExecutionEngine:
 
         completed_count = 0
         outputs_by_task: list[dict[str, Any]] = []
+        skipped_map = prior_completed_tasks or {}
 
         for task in sorted_tasks:
             if should_cancel is not None and should_cancel():
@@ -160,6 +163,23 @@ class ExecutionEngine:
                     },
                     error_message="Execution was cancelled by user request.",
                 )
+
+            if task.execution_order in skipped_map:
+                completed_count += 1
+                prior_summary = redact_sensitive_data(skipped_map[task.execution_order])
+                if isinstance(prior_summary, dict):
+                    outputs_by_task.append(prior_summary)
+                _emit(
+                    "INFO",
+                    "task_skipped_already_succeeded",
+                    f"Skipped task '{task.title}' (already SUCCEEDED in prior attempt).",
+                    task_id=task.task_id,
+                    details={"execution_order": task.execution_order, "reused": True},
+                )
+                continue
+
+            if on_heartbeat is not None:
+                on_heartbeat()
 
             tool_name, tool_args = resolve_task_tool(task)
             safe_tool_args = redact_sensitive_data(tool_args)

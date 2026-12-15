@@ -1,13 +1,14 @@
 """Persistence, authorization, lifecycle, cancellation, retry, and tool services for Executions."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import sys
+from typing import Any
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -42,11 +43,15 @@ from ai_engine.tools import (  # noqa: E402
     redact_sensitive_text,
 )
 from app.core.config import get_settings  # noqa: E402
+from app.db.session import get_session_factory  # noqa: E402
 from app.models.enums import (  # noqa: E402
     ApprovalEntityType,
     ApprovalStatus,
     ExecutionStatus,
+    FailureCategory,
     PlanStatus,
+    ReliabilityAlertSeverity,
+    ReliabilityComponent,
     RiskLevel,
 )
 from app.models.execution import (  # noqa: E402
@@ -85,11 +90,18 @@ from app.services.exceptions import (  # noqa: E402
     WorkflowSecurityConfigurationError,
 )
 from app.services.project_service import _get_owned_project_or_raise  # noqa: E402
+from app.services.reliability_telemetry import (  # noqa: E402
+    record_event_with_factory,
+    record_reliability_alert,
+    record_reliability_event,
+)
 from app.services.risk_classifier import classify_action_risk  # noqa: E402
 from app.services.task_service import _get_owned_task_or_raise  # noqa: E402
 from app.services import tool_service  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_EXECUTION_CLAIM_LEASE_SECONDS = 300
 
 _ACTIVE_EXECUTION_STATUSES: tuple[ExecutionStatus, ...] = (
     ExecutionStatus.QUEUED,
@@ -687,12 +699,28 @@ def _persist_engine_outcome(
     attempt_number: int,
     starting_event_seq: int,
     should_cancel: bool = False,
+    prior_completed_tasks: dict[int, dict[str, Any]] | None = None,
+    active_claim_id: str | None = None,
 ) -> None:
-    """Run ExecutionEngine and stage attempts, events, and tool records on `execution`."""
+    """Run ExecutionEngine and stage attempts, events, timing, and tool records on `execution`."""
     now_start = datetime.now(timezone.utc)
     if execution.started_at is None:
         execution.started_at = now_start
     execution.status = ExecutionStatus.RUNNING
+    db.flush()
+
+    def _heartbeat() -> None:
+        if active_claim_id:
+            try:
+                renew_execution_claim(
+                    db,
+                    execution_id=execution.id,
+                    owner_id=execution.owner_id,
+                    claim_id=active_claim_id,
+                    commit=False,
+                )
+            except ConflictError:
+                raise
 
     result = agent.execute(
         specs,
@@ -700,12 +728,26 @@ def _persist_engine_outcome(
         granted_permissions=set(execution.granted_permissions_json or []),
         human_approved=execution.human_approved,
         should_cancel=(lambda: should_cancel or execution.cancel_requested),
+        prior_completed_tasks=prior_completed_tasks,
+        on_heartbeat=_heartbeat if active_claim_id else None,
     )
     now_end = datetime.now(timezone.utc)
 
     execution.status = ExecutionStatus(result.status)
     execution.total_tasks = result.total_tasks
     execution.completed_tasks = result.completed_tasks
+    execution.duration_ms = round(max(0.0, (now_end - now_start).total_seconds() * 1000.0), 3)
+    if execution.status == ExecutionStatus.SUCCEEDED:
+        execution.error_code = None
+    elif execution.status == ExecutionStatus.CANCELLED:
+        execution.error_code = "CANCELLED"
+    elif execution.status == ExecutionStatus.AWAITING_APPROVAL:
+        execution.error_code = "APPROVAL_REQUIRED"
+    else:
+        execution.error_code = "EXECUTION_TASK_FAILED"
+    execution.claim_id = None
+    execution.claim_expires_at = None
+
     safe_exec_output = redact_sensitive_data(result.structured_output)
     execution.structured_output_json = safe_exec_output if isinstance(safe_exec_output, dict) else {}
     execution.error_message = (
@@ -852,6 +894,12 @@ def start_execution(
     execution_id = uuid.uuid4()
     encrypted_specs = _encrypt_execution_task_specs(execution_id, owner_id, specs)
     spec_hash = _compute_execution_spec_hash(specs, granted_perms)
+    initial_claim_id = None if payload.queue_only else uuid.uuid4().hex
+    initial_claim_expires_at = (
+        None
+        if payload.queue_only
+        else datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_EXECUTION_CLAIM_LEASE_SECONDS)
+    )
 
     execution = ExecutionSession(
         id=execution_id,
@@ -868,6 +916,8 @@ def start_execution(
         max_retries=payload.max_retries,
         total_tasks=len(specs),
         completed_tasks=0,
+        claim_id=initial_claim_id,
+        claim_expires_at=initial_claim_expires_at,
         task_specs_json=sanitized_specs,
         encrypted_task_specs=encrypted_specs,
         structured_output_json={},
@@ -889,6 +939,17 @@ def start_execution(
                     details_json={"total_tasks": len(specs)},
                 )
             )
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.EXECUTION,
+                operation="queue_execution",
+                entity_id=execution.id,
+                status=ExecutionStatus.QUEUED.value,
+                failure_category=FailureCategory.NONE,
+                metadata={"total_tasks": len(specs)},
+                commit=False,
+            )
         else:
             _persist_engine_outcome(
                 db,
@@ -897,6 +958,26 @@ def start_execution(
                 specs=specs,
                 attempt_number=1,
                 starting_event_seq=0,
+                active_claim_id=initial_claim_id,
+            )
+            execution.claim_id = None
+            execution.claim_expires_at = None
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.EXECUTION,
+                operation="start_execution",
+                entity_id=execution.id,
+                status=execution.status.value,
+                error_code=execution.error_code,
+                failure_category=(
+                    FailureCategory.NONE
+                    if execution.status == ExecutionStatus.SUCCEEDED
+                    else None
+                ),
+                duration_ms=float(execution.duration_ms or 0.0),
+                metadata={"total_tasks": execution.total_tasks, "completed_tasks": execution.completed_tasks},
+                commit=False,
             )
 
         if execution.status == ExecutionStatus.AWAITING_APPROVAL and not allow_workflow_approved:
@@ -915,6 +996,9 @@ def start_execution(
         db.rollback()
         logger.warning("Failed to persist execution start: %s", type(exc).__name__)
         raise ServiceDatabaseError("Unable to start and save execution session.") from exc
+    except Exception:
+        db.rollback()
+        raise
 
     refreshed = _get_owned_execution_or_raise(db, execution.id, owner_id)
     return _serialize_execution_session(refreshed, agent=execution_agent)
@@ -1182,6 +1266,480 @@ def cancel_execution(
     return _serialize_execution_session(refreshed)
 
 
+def acquire_execution_claim(
+    db: Session,
+    *,
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    allowed_statuses: tuple[ExecutionStatus, ...],
+    lease_seconds: int = DEFAULT_EXECUTION_CLAIM_LEASE_SECONDS,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> str:
+    """Atomically acquire an exclusive lease on ExecutionSession via CAS update."""
+    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    claim_id = uuid.uuid4().hex
+    lease_exp = now_utc + timedelta(seconds=max(1, int(lease_seconds)))
+
+    try:
+        res = db.execute(
+            update(ExecutionSession)
+            .where(
+                ExecutionSession.id == execution_id,
+                ExecutionSession.owner_id == owner_id,
+                ExecutionSession.status.in_(allowed_statuses),
+                or_(
+                    ExecutionSession.claim_id.is_(None),
+                    ExecutionSession.claim_expires_at.is_(None),
+                    ExecutionSession.claim_expires_at <= now_utc,
+                ),
+            )
+            .values(
+                status=ExecutionStatus.RUNNING,
+                claim_id=claim_id,
+                claim_expires_at=lease_exp,
+                started_at=func.coalesce(ExecutionSession.started_at, now_utc),
+                updated_at=now_utc,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            if commit:
+                db.rollback()
+            record_event_with_factory(
+                get_session_factory(),
+                owner_id=owner_id,
+                component=ReliabilityComponent.EXECUTION,
+                operation="acquire_execution_claim",
+                entity_id=execution_id,
+                status="CLAIM_CONFLICT",
+                error_code="EXECUTION_CLAIM_CONFLICT",
+                failure_category=FailureCategory.APPROVAL,
+            )
+            raise ConflictError(
+                f"Execution '{execution_id}' is currently claimed or not eligible for execution."
+            )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="acquire_execution_claim",
+            entity_id=execution_id,
+            status="CLAIMED",
+            metadata={"claim_id_prefix": claim_id[:8], "lease_seconds": int(lease_seconds)},
+            commit=False,
+        )
+        if commit:
+            db.commit()
+        return claim_id
+    except ConflictError:
+        raise
+    except SQLAlchemyError as exc:
+        if commit:
+            db.rollback()
+        raise ServiceDatabaseError("Unable to acquire execution lease.") from exc
+
+
+def renew_execution_claim(
+    db: Session,
+    *,
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    claim_id: str,
+    lease_seconds: int = DEFAULT_EXECUTION_CLAIM_LEASE_SECONDS,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> datetime:
+    """Extend an active, unexpired execution lease matching `claim_id` and `owner_id`."""
+    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    new_exp = now_utc + timedelta(seconds=max(1, int(lease_seconds)))
+
+    try:
+        res = db.execute(
+            update(ExecutionSession)
+            .where(
+                ExecutionSession.id == execution_id,
+                ExecutionSession.owner_id == owner_id,
+                ExecutionSession.status == ExecutionStatus.RUNNING,
+                ExecutionSession.claim_id == claim_id,
+                ExecutionSession.claim_expires_at.is_not(None),
+                ExecutionSession.claim_expires_at > now_utc,
+            )
+            .values(claim_expires_at=new_exp, updated_at=now_utc)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            if commit:
+                db.rollback()
+            raise ConflictError(
+                f"Execution '{execution_id}' heartbeat failed; lease expired or superseded."
+            )
+        if commit:
+            db.commit()
+        return new_exp
+    except ConflictError:
+        raise
+    except SQLAlchemyError as exc:
+        if commit:
+            db.rollback()
+        raise ServiceDatabaseError("Unable to renew execution lease.") from exc
+
+
+def release_execution_claim(
+    db: Session,
+    *,
+    execution_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    claim_id: str,
+    commit: bool = True,
+) -> bool:
+    """Release an execution lease only if the caller still owns the active `claim_id`."""
+    now_utc = datetime.now(timezone.utc)
+    try:
+        res = db.execute(
+            update(ExecutionSession)
+            .where(
+                ExecutionSession.id == execution_id,
+                ExecutionSession.owner_id == owner_id,
+                ExecutionSession.claim_id == claim_id,
+            )
+            .values(claim_id=None, claim_expires_at=None, updated_at=now_utc)
+            .execution_options(synchronize_session=False)
+        )
+        released = int(res.rowcount or 0) == 1
+        if released:
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.EXECUTION,
+                operation="release_execution_claim",
+                entity_id=execution_id,
+                status="RELEASED",
+                metadata={"claim_id_prefix": claim_id[:8]},
+                commit=False,
+            )
+        if commit:
+            db.commit()
+        return released
+    except SQLAlchemyError as exc:
+        if commit:
+            db.rollback()
+        raise ServiceDatabaseError("Unable to release execution lease.") from exc
+
+
+def _build_prior_succeeded_tasks_map(execution: ExecutionSession) -> dict[int, dict[str, Any]]:
+    """Return previously SUCCEEDED task structured outputs by execution_order."""
+    prior_map: dict[int, dict[str, Any]] = {}
+    by_order_latest: dict[int, ExecutionTaskAttempt] = {}
+    for att in execution.attempts:
+        existing = by_order_latest.get(att.execution_order)
+        if existing is None or att.attempt_number >= existing.attempt_number:
+            by_order_latest[att.execution_order] = att
+    for order, att in by_order_latest.items():
+        if att.status == ExecutionStatus.SUCCEEDED:
+            prior_map[order] = dict(
+                att.structured_output_json
+                or {
+                    "task_id": str(att.task_id) if att.task_id else None,
+                    "task_title": att.task_title,
+                    "tool_name": att.tool_name,
+                    "output": dict(att.tool_output_json or {}),
+                }
+            )
+    return prior_map
+
+
+def _detect_uncertain_in_flight_task(execution: ExecutionSession) -> str | None:
+    """Return task title if persisted state shows an in-flight task with an uncertain outcome."""
+    for att in reversed(execution.attempts):
+        if att.status in (ExecutionStatus.RUNNING, ExecutionStatus.QUEUED):
+            return att.task_title
+
+    started_orders: dict[str, int] = {}
+    terminal_orders: dict[str, int] = {}
+    title_by_key: dict[str, str] = {}
+    for ev in execution.events:
+        details = ev.details_json if isinstance(ev.details_json, dict) else {}
+        key = str(ev.attempt_id or details.get("execution_order") or details.get("tool_name") or ev.message)
+        if ev.event_type == "task_started":
+            started_orders[key] = started_orders.get(key, 0) + 1
+            title_by_key[key] = ev.message
+        elif ev.event_type in (
+            "task_succeeded",
+            "task_failed",
+            "execution_cancelled",
+            "awaiting_human_approval",
+        ):
+            terminal_orders[key] = terminal_orders.get(key, 0) + 1
+
+    for key, s_cnt in started_orders.items():
+        if s_cnt > terminal_orders.get(key, 0):
+            return title_by_key.get(key, "in-flight task")
+
+    # If execution entered RUNNING with no terminal or clean pause record and has uncompleted
+    # restricted tasks, treat in-flight progress as uncertain rather than blindly replaying.
+    return None
+
+
+def detect_stale_executions(
+    db: Session,
+    *,
+    owner_id: uuid.UUID,
+    now: datetime | None = None,
+) -> list[ExecutionSession]:
+    """Find owner-scoped RUNNING ExecutionSessions whose claim lease is missing or expired."""
+    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    return list(
+        db.scalars(
+            select(ExecutionSession)
+            .where(
+                ExecutionSession.owner_id == owner_id,
+                ExecutionSession.status == ExecutionStatus.RUNNING,
+                or_(
+                    ExecutionSession.claim_expires_at.is_(None),
+                    ExecutionSession.claim_expires_at <= now_utc,
+                ),
+            )
+            .order_by(ExecutionSession.created_at.asc())
+        ).all()
+    )
+
+
+def recover_stale_execution(
+    db: Session,
+    execution_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+    resume: bool = False,
+    agent: ExecutionAgent | None = None,
+    now: datetime | None = None,
+) -> ExecutionSessionRead:
+    """Safely recover a stale RUNNING ExecutionSession without replaying uncertain or consumed steps."""
+    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    if execution.status != ExecutionStatus.RUNNING:
+        raise ConflictError(
+            f"Execution '{execution_id}' is not RUNNING (current status: {execution.status.value})."
+        )
+    lease_exp = _as_utc(execution.claim_expires_at)
+    if lease_exp is not None and now_utc < lease_exp:
+        raise ConflictError(
+            f"Execution '{execution_id}' has an active lease expiring at {lease_exp.isoformat()}."
+        )
+
+    recovery_claim_id = acquire_execution_claim(
+        db,
+        execution_id=execution.id,
+        owner_id=owner_id,
+        allowed_statuses=(ExecutionStatus.RUNNING,),
+        now=now_utc,
+        commit=True,
+    )
+    execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    record_reliability_event(
+        db,
+        owner_id=owner_id,
+        component=ReliabilityComponent.EXECUTION,
+        operation="detect_stale_execution",
+        entity_id=execution.id,
+        status="STALE_DETECTED",
+        error_code="STALE_LEASE_EXPIRED",
+        failure_category=FailureCategory.TIMEOUT,
+        commit=True,
+    )
+
+    execution_agent = agent or build_execution_agent_for_user(owner_id)
+    next_seq = max((ev.sequence_no for ev in execution.events), default=0) + 1
+
+    # 1. Respect pending user cancellation cleanly.
+    if execution.cancel_requested:
+        execution.status = ExecutionStatus.CANCELLED
+        execution.error_code = "CANCELLED"
+        execution.completed_at = now_utc
+        execution.claim_id = None
+        execution.claim_expires_at = None
+        db.add(
+            ExecutionEvent(
+                execution_id=execution.id,
+                sequence_no=next_seq,
+                level="WARNING",
+                event_type="execution_stale_cancelled",
+                message="Recovered stale execution into CANCELLED state per pending cancel request.",
+                details_json={},
+            )
+        )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="recover_stale_execution",
+            entity_id=execution.id,
+            status="CANCELLED",
+            error_code="CANCELLED",
+            failure_category=FailureCategory.CANCELLED,
+            commit=False,
+        )
+        db.commit()
+        return _serialize_execution_session(_get_owned_execution_or_raise(db, execution.id, owner_id), agent=execution_agent)
+
+    # 2. Decrypt specs and check uncertain in-flight task or consumed Phase 10 approval.
+    specs = _decrypt_execution_task_specs(execution)
+    uncertain_task = _detect_uncertain_in_flight_task(execution)
+    requires_restricted = _specs_require_restricted_tool_approval(specs, agent=execution_agent)
+    latest_req = ApprovalService.find_latest_request_for_entity(
+        db,
+        owner_id=owner_id,
+        entity_type=ApprovalEntityType.EXECUTION_SESSION,
+        entity_id=execution.id,
+    )
+    approval_already_consumed = bool(
+        (requires_restricted and latest_req is None)
+        or (
+            latest_req is not None
+            and (latest_req.consumed_at is not None or latest_req.status != ApprovalStatus.APPROVED)
+        )
+    )
+
+    if uncertain_task is not None or approval_already_consumed:
+        reason_code = (
+            "UNCERTAIN_IN_FLIGHT_REQUIRES_REVIEW"
+            if uncertain_task is not None
+            else "APPROVAL_REPLAY_BLOCKED"
+        )
+        reason_msg = (
+            f"Stale execution requires review: in-flight task '{uncertain_task}' had an uncertain outcome before worker lease expired."
+            if uncertain_task is not None
+            else "Stale execution halted: consumed or missing Phase 10 approval cannot be replayed automatically."
+        )
+        execution.status = ExecutionStatus.FAILED
+        execution.error_code = reason_code
+        execution.error_message = redact_sensitive_text(reason_msg)
+        execution.completed_at = now_utc
+        execution.claim_id = None
+        execution.claim_expires_at = None
+        db.add(
+            ExecutionEvent(
+                execution_id=execution.id,
+                sequence_no=next_seq,
+                level="ERROR",
+                event_type="execution_stale_requires_review",
+                message=redact_sensitive_text(reason_msg),
+                details_json={"error_code": reason_code},
+            )
+        )
+        record_reliability_alert(
+            db,
+            owner_id=owner_id,
+            alert_type="STALE_EXECUTION_REQUIRES_REVIEW",
+            severity=ReliabilityAlertSeverity.CRITICAL,
+            component=ReliabilityComponent.EXECUTION,
+            title="Stale execution requires manual review",
+            message=reason_msg,
+            commit=False,
+        )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="recover_stale_execution",
+            entity_id=execution.id,
+            status="FAILED",
+            error_code=reason_code,
+            failure_category=FailureCategory.APPROVAL,
+            commit=False,
+        )
+        db.commit()
+        return _serialize_execution_session(
+            _get_owned_execution_or_raise(db, execution.id, owner_id),
+            agent=execution_agent,
+        )
+
+    prior_succeeded = _build_prior_succeeded_tasks_map(execution)
+    if not resume:
+        execution.status = ExecutionStatus.QUEUED
+        execution.error_code = "STALE_RECOVERED_TO_QUEUED"
+        execution.claim_id = None
+        execution.claim_expires_at = None
+        db.add(
+            ExecutionEvent(
+                execution_id=execution.id,
+                sequence_no=next_seq,
+                level="WARNING",
+                event_type="execution_stale_recovered",
+                message="Recovered stale execution to QUEUED without repeating already-succeeded tasks.",
+                details_json={"completed_orders": sorted(prior_succeeded.keys())},
+            )
+        )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="recover_stale_execution",
+            entity_id=execution.id,
+            status="RECOVERED_QUEUED",
+            failure_category=FailureCategory.NONE,
+            metadata={"completed_orders": sorted(prior_succeeded.keys())},
+            commit=False,
+        )
+        db.commit()
+        return _serialize_execution_session(
+            _get_owned_execution_or_raise(db, execution.id, owner_id),
+            agent=execution_agent,
+        )
+
+    # Safe resume: continue remaining unstarted safe tasks (never repeat prior_succeeded).
+    try:
+        db.add(
+            ExecutionEvent(
+                execution_id=execution.id,
+                sequence_no=next_seq,
+                level="INFO",
+                event_type="execution_stale_resumed",
+                message="Resuming stale execution safely from remaining uncompleted tasks.",
+                details_json={"completed_orders": sorted(prior_succeeded.keys())},
+            )
+        )
+        _persist_engine_outcome(
+            db,
+            execution=execution,
+            agent=execution_agent,
+            specs=specs,
+            attempt_number=execution.retry_count + 1,
+            starting_event_seq=next_seq,
+            prior_completed_tasks=prior_succeeded,
+            active_claim_id=recovery_claim_id,
+        )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="recover_stale_execution",
+            entity_id=execution.id,
+            status=execution.status.value,
+            error_code=execution.error_code,
+            duration_ms=float(execution.duration_ms or 0.0),
+            commit=False,
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        err_row = _get_owned_execution_or_raise(db, execution_id, owner_id)
+        if err_row.claim_id == recovery_claim_id:
+            err_row.status = ExecutionStatus.FAILED
+            err_row.error_code = "STALE_RECOVERY_FAILED"
+            err_row.error_message = redact_sensitive_text(str(exc))
+            err_row.claim_id = None
+            err_row.claim_expires_at = None
+            err_row.completed_at = datetime.now(timezone.utc)
+            db.commit()
+        raise
+
+    return _serialize_execution_session(
+        _get_owned_execution_or_raise(db, execution.id, owner_id),
+        agent=execution_agent,
+    )
+
+
 def _run_staged_execution(
     db: Session,
     *,
@@ -1191,8 +1749,64 @@ def _run_staged_execution(
     attempt_number: int,
     add_retry_event: bool,
     error_message: str,
+    prior_completed_tasks: dict[int, dict[str, Any]] | None = None,
+    commit_claim: bool = True,
 ) -> ExecutionSessionRead:
-    """Persist outcome & commit transaction for a prepared execution run."""
+    """Atomically claim lease, run execution tasks, release lease, and persist outcome."""
+    prior_status = execution.status
+    now_utc = datetime.now(timezone.utc)
+    claim_id = uuid.uuid4().hex
+    claim_exp = now_utc + timedelta(seconds=DEFAULT_EXECUTION_CLAIM_LEASE_SECONDS)
+
+    try:
+        cas = db.execute(
+            update(ExecutionSession)
+            .where(
+                ExecutionSession.id == execution.id,
+                ExecutionSession.owner_id == execution.owner_id,
+                ExecutionSession.status == prior_status,
+                or_(
+                    ExecutionSession.claim_id.is_(None),
+                    ExecutionSession.claim_expires_at.is_(None),
+                    ExecutionSession.claim_expires_at <= now_utc,
+                ),
+            )
+            .values(
+                status=ExecutionStatus.RUNNING,
+                claim_id=claim_id,
+                claim_expires_at=claim_exp,
+                started_at=func.coalesce(ExecutionSession.started_at, now_utc),
+                updated_at=now_utc,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cas.rowcount != 1:
+            db.rollback()
+            record_event_with_factory(
+                get_session_factory(),
+                owner_id=execution.owner_id,
+                component=ReliabilityComponent.EXECUTION,
+                operation="staged_execution_claim",
+                entity_id=execution.id,
+                status="CLAIM_CONFLICT",
+                error_code="EXECUTION_CLAIM_CONFLICT",
+                failure_category=FailureCategory.APPROVAL,
+            )
+            raise ConflictError(
+                f"Execution '{execution.id}' is currently running or already claimed concurrently."
+            )
+        if commit_claim:
+            db.commit()
+        else:
+            db.flush()
+        db.refresh(execution)
+    except (ConflictError, ForbiddenError, WorkflowIntegrityError):
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("Failed claiming execution %s: %s", execution.id, type(exc).__name__)
+        raise ServiceDatabaseError(error_message) from exc
+
     next_seq = max((ev.sequence_no for ev in execution.events), default=0)
     try:
         if add_retry_event:
@@ -1218,6 +1832,20 @@ def _run_staged_execution(
             specs=specs,
             attempt_number=attempt_number,
             starting_event_seq=next_seq,
+            prior_completed_tasks=prior_completed_tasks,
+            active_claim_id=claim_id,
+        )
+        record_reliability_event(
+            db,
+            owner_id=execution.owner_id,
+            component=ReliabilityComponent.EXECUTION,
+            operation="execute_session",
+            entity_id=execution.id,
+            status=execution.status.value,
+            error_code=execution.error_code,
+            retry_attempt=execution.retry_count,
+            duration_ms=float(execution.duration_ms or 0.0),
+            commit=False,
         )
         db.commit()
     except (ConflictError, ForbiddenError, WorkflowIntegrityError):
@@ -1227,8 +1855,31 @@ def _run_staged_execution(
         db.rollback()
         logger.warning("Failed to run execution %s: %s", execution.id, type(exc).__name__)
         raise ServiceDatabaseError(error_message) from exc
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        try:
+            fail_row = _get_owned_execution_or_raise(db, execution.id, execution.owner_id)
+            if fail_row.claim_id == claim_id:
+                fail_row.status = ExecutionStatus.FAILED
+                fail_row.error_code = "EXECUTION_INTERNAL_ERROR"
+                fail_row.error_message = redact_sensitive_text(str(exc))
+                fail_row.claim_id = None
+                fail_row.claim_expires_at = None
+                fail_row.completed_at = datetime.now(timezone.utc)
+                record_reliability_event(
+                    db,
+                    owner_id=execution.owner_id,
+                    component=ReliabilityComponent.EXECUTION,
+                    operation="execute_session",
+                    entity_id=execution.id,
+                    status="FAILED",
+                    error_code="EXECUTION_INTERNAL_ERROR",
+                    retry_attempt=fail_row.retry_count,
+                    commit=False,
+                )
+                db.commit()
+        except Exception:
+            db.rollback()
         raise
 
     refreshed = _get_owned_execution_or_raise(db, execution.id, execution.owner_id)
@@ -1249,6 +1900,16 @@ def retry_execution(
     Retry cannot bypass approval or reuse consumed/expired/rejected approvals.
     """
     execution = _get_owned_execution_or_raise(db, execution_id, owner_id)
+    if execution.status == ExecutionStatus.RUNNING:
+        lease_exp = _as_utc(execution.claim_expires_at)
+        now_utc = datetime.now(timezone.utc)
+        if lease_exp is not None and now_utc < lease_exp:
+            raise ConflictError(
+                f"Execution '{execution_id}' is currently running under an active claim lease."
+            )
+        raise ConflictError(
+            f"Execution '{execution_id}' has a stale RUNNING claim; invoke stale recovery before retrying."
+        )
     if execution.status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.CANCELLED):
         raise ConflictError(
             f"Execution '{execution_id}' in '{execution.status.value}' status cannot be retried."
@@ -1407,6 +2068,12 @@ def retry_execution(
         human_approved=execution.human_approved,
     )
 
+    prior_completed = (
+        _build_prior_succeeded_tasks_map(execution)
+        if not specs_changed
+        else None
+    )
+
     return _run_staged_execution(
         db,
         execution=execution,
@@ -1415,6 +2082,7 @@ def retry_execution(
         attempt_number=attempt_number,
         add_retry_event=not is_resuming_queued_or_approval,
         error_message="Unable to retry execution session.",
+        prior_completed_tasks=prior_completed,
     )
 
 
@@ -1509,6 +2177,7 @@ def approve_execution(
         attempt_number=execution.retry_count + 1,
         add_retry_event=False,
         error_message="Unable to approve and run execution session.",
+        commit_claim=False,
     )
 
 

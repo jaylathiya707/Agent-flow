@@ -75,6 +75,8 @@ class ExecutionAgent:
         human_approved: bool = False,
         plan_status: str | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        prior_completed_tasks: dict[int, dict[str, Any]] | None = None,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> ExecutionEngineResult:
         """Validate authorization and execute tasks via ExecutionEngine."""
         perms = granted_permissions if granted_permissions is not None else {
@@ -94,4 +96,6 @@ class ExecutionAgent:
             granted_permissions=perms,
             human_approved=human_approved,
             should_cancel=should_cancel,
+            prior_completed_tasks=prior_completed_tasks,
+            on_heartbeat=on_heartbeat,
         )

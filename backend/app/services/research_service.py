@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from ai_engine.memory import format_rag_context_prompt  # noqa: E402
-from ai_engine.planner import ResearchContextInput, build_llm_provider  # noqa: E402
+from ai_engine.planner import ResearchContextInput  # noqa: E402
 from ai_engine.research import (  # noqa: E402
     DevelopmentApproach,
     ResearchAgent,
@@ -34,6 +34,7 @@ from app.schemas.research import (  # noqa: E402
     ResearchReportRead,
     ResearchReportSummary,
 )
+from app.services.circuit_breaker_service import build_configured_llm_provider  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ForbiddenError,
     ResourceNotFoundError,
@@ -45,14 +46,9 @@ logger = logging.getLogger(__name__)
 
 
 def _build_default_research_agent() -> ResearchAgent:
-    """Build ResearchAgent reusing Phase 5's shared LLM provider factory."""
+    """Build ResearchAgent reusing Phase 5's shared resilient LLM provider factory."""
     settings = get_settings()
-    provider = build_llm_provider(
-        provider=settings.llm_provider,
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url,
-        model_name=settings.llm_model,
-    )
+    provider = build_configured_llm_provider(settings)
     return ResearchAgent(llm_provider=provider)
 
 

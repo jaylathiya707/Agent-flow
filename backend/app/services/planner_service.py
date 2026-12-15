@@ -24,7 +24,6 @@ from ai_engine.planner import (  # noqa: E402
     PlannerAgent,
     PlannerMilestone,
     PlannerSubtask,
-    build_llm_provider,
 )
 from ai_engine.planner.effort_estimator import APPROXIMATION_NOTE  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
@@ -57,6 +56,7 @@ from app.schemas.planner import (  # noqa: E402
     PlanningSessionSummary,
 )
 from app.services.approval_service import ApprovalService  # noqa: E402
+from app.services.circuit_breaker_service import build_configured_llm_provider  # noqa: E402
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
@@ -72,12 +72,7 @@ logger = logging.getLogger(__name__)
 def _build_default_planner_agent() -> PlannerAgent:
     """Build PlannerAgent configured from runtime environment settings."""
     settings = get_settings()
-    provider = build_llm_provider(
-        provider=settings.llm_provider,
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url,
-        model_name=settings.llm_model,
-    )
+    provider = build_configured_llm_provider(settings)
     return PlannerAgent(llm_provider=provider)
 
 

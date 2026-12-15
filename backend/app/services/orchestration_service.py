@@ -36,7 +36,10 @@ from app.db.session import get_session_factory  # noqa: E402
 from app.models.enums import (  # noqa: E402
     ApprovalEntityType,
     ApprovalStatus,
+    FailureCategory,
     MemoryScope,
+    ReliabilityAlertSeverity,
+    ReliabilityComponent,
     WorkflowStatus,
 )
 from app.models.execution import ExecutionSession  # noqa: E402
@@ -75,6 +78,11 @@ from app.services import (  # noqa: E402
 )
 from app.services.approval_service import ApprovalService  # noqa: E402
 from app.services.memory_service import MemoryValidationError  # noqa: E402
+from app.services.reliability_telemetry import (  # noqa: E402
+    record_event_with_factory,
+    record_reliability_alert,
+    record_reliability_event,
+)
 from app.services.exceptions import (  # noqa: E402
     ConflictError,
     ForbiddenError,
@@ -293,9 +301,30 @@ def _recover_stale_running_workflow(
         )
         if cas_res.rowcount != 1:
             db.rollback()
+            record_event_with_factory(
+                get_session_factory(),
+                owner_id=owner_id,
+                component=ReliabilityComponent.WORKFLOW,
+                operation="recover_stale_workflow",
+                entity_id=row.id,
+                status="CONFLICT",
+                error_code="WORKFLOW_RECOVERY_CONFLICT",
+                failure_category=FailureCategory.INTERNAL,
+                metadata={"workflow_status": row.workflow_status.value},
+            )
             raise ConflictError(
                 f"Workflow '{row.id}' recovery lease could not be acquired concurrently."
             )
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.WORKFLOW,
+            operation="recover_stale_workflow",
+            entity_id=row.id,
+            status="STALE_DETECTED",
+            metadata={"recovery_claim_id": recovery_claim_id},
+            commit=False,
+        )
         db.commit()
         db.refresh(row)
     except ConflictError:
@@ -320,6 +349,20 @@ def _recover_stale_running_workflow(
                 db,
                 row=fenced_row,
                 orchestrator=orchestrator,
+                commit=False,
+            )
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.WORKFLOW,
+                operation="recover_stale_workflow",
+                entity_id=row.id,
+                status="RECOVERED",
+                failure_category=FailureCategory.NONE,
+                metadata={
+                    "checkpoint_advanced": True,
+                    "workflow_status": fenced_row.workflow_status.value,
+                },
                 commit=False,
             )
             db.commit()
@@ -349,6 +392,31 @@ def _recover_stale_running_workflow(
             *(fenced_row.errors_json or []),
             "Abandoned workflow claim recovered after lease expiry; checkpoint did not advance. Consumed approval cannot be replayed and a new approval is required.",
         ]
+        record_reliability_event(
+            db,
+            owner_id=owner_id,
+            component=ReliabilityComponent.WORKFLOW,
+            operation="recover_stale_workflow",
+            entity_id=row.id,
+            status="FAILED",
+            error_code="ABANDONED_WORKFLOW_CLAIM",
+            failure_category=FailureCategory.APPROVAL,
+            metadata={"checkpoint_advanced": False},
+            commit=False,
+        )
+        record_reliability_alert(
+            db,
+            owner_id=owner_id,
+            alert_type="STALE_RUN_DETECTED",
+            severity=ReliabilityAlertSeverity.CRITICAL,
+            component=ReliabilityComponent.WORKFLOW,
+            title="Abandoned workflow failed closed",
+            message=(
+                f"Workflow {row.id} claim lease expired before checkpoint advancement and now "
+                "requires fresh approval."
+            ),
+            commit=False,
+        )
         db.commit()
     except ConflictError:
         raise
@@ -1960,8 +2028,20 @@ def resume_workflow(
         requires_restricted = _workflow_overrides_require_restricted_approval(
             effective_overrides, owner_id=owner_id
         )
-        if not hash_matches and requires_restricted:
-            # Escalating or altering restricted WRITE/DESTRUCTIVE overrides after failure requires fresh approval
+        latest_wf_req = ApprovalService.find_latest_request_for_entity(
+            db,
+            owner_id=owner_id,
+            entity_type=ApprovalEntityType.WORKFLOW_PLAN,
+            entity_id=row.id,
+        )
+        approval_consumed_or_missing = (
+            latest_wf_req is None
+            or latest_wf_req.status != ApprovalStatus.APPROVED
+            or latest_wf_req.consumed_at is not None
+        )
+        if requires_restricted and (not hash_matches or approval_consumed_or_missing):
+            # Escalating, altering, or retrying restricted WRITE/DESTRUCTIVE overrides after failure
+            # requires fresh human approval so a consumed approval is never replayed.
             now_utc = _now_utc()
             now_iso = now_utc.isoformat()
             ApprovalService.invalidate_approvals_for_entity(
@@ -1969,7 +2049,7 @@ def resume_workflow(
                 owner_id=owner_id,
                 entity_type=ApprovalEntityType.WORKFLOW_PLAN,
                 entity_id=row.id,
-                reason="Restricted overrides introduced during workflow retry require fresh approval.",
+                reason="Restricted workflow retry requires fresh human approval.",
                 now=now_utc,
                 commit=False,
             )
@@ -1985,7 +2065,7 @@ def resume_workflow(
                 {
                     "stage": "HUMAN_APPROVAL",
                     "status": "REAPPROVAL_REQUIRED",
-                    "message": "Restricted overrides introduced during workflow retry require fresh human approval.",
+                    "message": "Restricted overrides during workflow retry require fresh human approval.",
                     "timestamp": now_iso,
                 },
             ]
@@ -1993,6 +2073,17 @@ def resume_workflow(
                 db,
                 row=row,
                 orchestrator=orchestrator,
+                commit=False,
+            )
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.WORKFLOW,
+                operation="retry_workflow",
+                entity_id=row.id,
+                status="AWAITING_APPROVAL",
+                error_code="APPROVAL_REPLAY_BLOCKED" if hash_matches else "REAPPROVAL_REQUIRED",
+                failure_category=FailureCategory.APPROVAL,
                 commit=False,
             )
             try:
@@ -2006,27 +2097,121 @@ def resume_workflow(
         if incoming_overrides is not None:
             row.encrypted_task_overrides = _encrypt_task_overrides(row.id, effective_overrides)
             row.task_overrides_json = _redact_task_overrides_list(effective_overrides)
-            db.commit()
 
+        now_utc = _now_utc()
+        retry_claim_id = uuid.uuid4().hex
+        retry_expires_at = now_utc + timedelta(seconds=DEFAULT_WORKFLOW_CLAIM_LEASE_SECONDS)
+        claim_values: dict[str, Any] = {
+            "workflow_status": WorkflowStatus.RUNNING,
+            "claim_id": retry_claim_id,
+            "claim_acquired_at": now_utc,
+            "claim_expires_at": retry_expires_at,
+            "updated_at": now_utc,
+        }
+        if not hash_matches and not requires_restricted:
+            claim_values["approved_spec_hash"] = None
+        try:
+            claim_result = db.execute(
+                update(WorkflowRun)
+                .where(
+                    WorkflowRun.id == row.id,
+                    WorkflowRun.owner_id == owner_id,
+                    WorkflowRun.workflow_status == WorkflowStatus.FAILED,
+                    or_(
+                        WorkflowRun.claim_id.is_(None),
+                        WorkflowRun.claim_expires_at <= now_utc,
+                    ),
+                )
+                .values(**claim_values)
+                .execution_options(synchronize_session=False)
+            )
+            if claim_result.rowcount != 1:
+                db.rollback()
+                record_event_with_factory(
+                    get_session_factory(),
+                    owner_id=owner_id,
+                    component=ReliabilityComponent.WORKFLOW,
+                    operation="retry_workflow",
+                    entity_id=row.id,
+                    status="CONFLICT",
+                    error_code="WORKFLOW_RETRY_CONFLICT",
+                    failure_category=FailureCategory.INTERNAL,
+                    metadata={"workflow_status": row.workflow_status.value},
+                )
+                raise ConflictError(
+                    f"Workflow '{workflow_id}' failed retry was already claimed concurrently."
+                )
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.WORKFLOW,
+                operation="retry_workflow",
+                entity_id=row.id,
+                status="CLAIMED",
+                retry_attempt=int(row.retry_count or 0) + 1,
+                metadata={"claim_id": retry_claim_id},
+                commit=False,
+            )
+            db.commit()
+        except ConflictError:
+            raise
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.warning("Failed claiming workflow retry %s: %s", workflow_id, type(exc).__name__)
+            raise ServiceDatabaseError("Unable to claim workflow retry lease.") from exc
+
+        retry_started_at = _now_utc()
         try:
             final_state = orchestrator.retry_execution(
                 str(workflow_id),
                 task_overrides=effective_overrides,
             )
-            row = _get_owned_workflow_or_raise(db, workflow_id, owner_id)
+            row = _fence_and_release_workflow_claim(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                claim_id=retry_claim_id,
+            )
             _sync_workflow_from_state(row, final_state)
+            _sync_workflow_gate_approval_request(
+                db,
+                row=row,
+                orchestrator=orchestrator,
+                commit=False,
+            )
+            retry_duration_ms = round(
+                max(0.0, (_now_utc() - retry_started_at).total_seconds() * 1000.0),
+                3,
+            )
+            record_reliability_event(
+                db,
+                owner_id=owner_id,
+                component=ReliabilityComponent.WORKFLOW,
+                operation="retry_workflow",
+                entity_id=row.id,
+                status=row.workflow_status.value,
+                retry_attempt=int(row.retry_count or 0),
+                duration_ms=retry_duration_ms,
+                error_code=None
+                if row.workflow_status == WorkflowStatus.COMPLETED
+                else row.workflow_status.value,
+                failure_category=FailureCategory.NONE
+                if row.workflow_status == WorkflowStatus.COMPLETED
+                else None,
+                commit=False,
+            )
             db.commit()
             _record_workflow_completion_memory(db, owner_id=owner_id, row=row, state=final_state)
-        except WorkflowEncryptionKeyError as exc:
-            db.rollback()
-            raise WorkflowSecurityConfigurationError(str(exc)) from exc
-        except WorkflowSecretIntegrityError as exc:
-            db.rollback()
-            raise WorkflowIntegrityError(str(exc)) from exc
-        except SQLAlchemyError as exc:
-            db.rollback()
-            logger.warning("Failed to retry workflow %s: %s", workflow_id, type(exc).__name__)
-            raise ServiceDatabaseError("Unable to retry workflow execution.") from exc
+        except Exception as exc:
+            _handle_post_claim_execution_exception(
+                db,
+                workflow_id=workflow_id,
+                owner_id=owner_id,
+                active_claim_id=retry_claim_id,
+                orchestrator=orchestrator,
+                failure_prefix="Workflow retry failed",
+                exc=exc,
+            )
         return _serialize_workflow(_get_owned_workflow_or_raise(db, workflow_id, owner_id))
 
     raise ConflictError(
