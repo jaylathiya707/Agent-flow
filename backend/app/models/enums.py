@@ -202,6 +202,63 @@ class ReliabilityAlertSeverity(str, Enum):
     CRITICAL = "CRITICAL"
 
 
+class EvaluationExecutionMode(str, Enum):
+    """Supported execution strategies compared in Phase 12 experiments."""
+
+    SEQUENTIAL_EXECUTION = "SEQUENTIAL_EXECUTION"
+    LANGGRAPH_ORCHESTRATION = "LANGGRAPH_ORCHESTRATION"
+    PLANNER_ONLY = "PLANNER_ONLY"
+    RESEARCH_AND_PLAN = "RESEARCH_AND_PLAN"
+
+
+class EvaluationRunStatus(str, Enum):
+    """Lifecycle states for a repeatable Phase 12 benchmark evaluation run."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class EvaluationResultStatus(str, Enum):
+    """Per-case outcome recorded inside an EvaluationRun."""
+
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+    ERROR = "ERROR"
+    SKIPPED = "SKIPPED"
+
+
+class EvaluationScorerType(str, Enum):
+    """Explicit scorer family ensuring heterogeneous metrics remain separate."""
+
+    EXACT_MATCH = "EXACT_MATCH"
+    RULE_ASSERTION = "RULE_ASSERTION"
+    SCHEMA_VALIDATOR = "SCHEMA_VALIDATOR"
+    SEMANTIC_SIMILARITY = "SEMANTIC_SIMILARITY"
+    LLM_JUDGE = "LLM_JUDGE"
+    HUMAN_REVIEW = "HUMAN_REVIEW"
+    OPERATIONAL = "OPERATIONAL"
+
+
+class EvaluationDifficulty(str, Enum):
+    """Standardized difficulty levels for benchmark test cases."""
+
+    EASY = "EASY"
+    MEDIUM = "MEDIUM"
+    HARD = "HARD"
+    ADVERSARIAL = "ADVERSARIAL"
+
+
+class UsageSource(str, Enum):
+    """Origin of token usage telemetry distinguishing fallback zero from missing provider data."""
+
+    PROVIDER = "PROVIDER"
+    FALLBACK_ZERO = "FALLBACK_ZERO"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
 _STATUS_ALIASES: dict[str, TaskStatus] = {
     "TODO": TaskStatus.TODO,
     "PENDING": TaskStatus.TODO,

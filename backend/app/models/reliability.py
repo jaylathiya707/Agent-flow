@@ -186,6 +186,30 @@ class ReliabilityMetricEvent(Base):
         server_default=text("0"),
         nullable=False,
     )
+    prompt_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    completion_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    total_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    usage_source: Mapped[str | None] = mapped_column(
+        String(24),
+        nullable=True,
+    )
+    estimated_cost_usd: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+    pricing_version: Mapped[str | None] = mapped_column(
+        String(48),
+        nullable=True,
+    )
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         default=dict,

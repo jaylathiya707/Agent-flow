@@ -10,6 +10,12 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.models.execution import ExecutionSession
+    from app.models.evaluation import (
+        BenchmarkReport,
+        EvaluationDataset,
+        EvaluationExperiment,
+        EvaluationRun,
+    )
     from app.models.governance import (
         ApprovalAuditLog,
         ApprovalPolicy,
@@ -133,6 +139,26 @@ class User(Base, TimestampMixin):
     )
     reliability_alerts: Mapped[list["ReliabilityAlert"]] = relationship(
         foreign_keys="ReliabilityAlert.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    evaluation_datasets: Mapped[list["EvaluationDataset"]] = relationship(
+        foreign_keys="EvaluationDataset.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    evaluation_experiments: Mapped[list["EvaluationExperiment"]] = relationship(
+        foreign_keys="EvaluationExperiment.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    evaluation_runs: Mapped[list["EvaluationRun"]] = relationship(
+        foreign_keys="EvaluationRun.owner_id",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    benchmark_reports: Mapped[list["BenchmarkReport"]] = relationship(
+        foreign_keys="BenchmarkReport.owner_id",
         back_populates="owner",
         cascade="all, delete-orphan",
     )

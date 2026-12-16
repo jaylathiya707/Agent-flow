@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import random
+import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -89,6 +90,64 @@ class LLMMalformedOutputError(LLMProviderError):
 
 
 @dataclass(frozen=True)
+class LLMTokenUsage:
+    """Normalized LLM token usage telemetry distinguishing fallback zero from missing data."""
+
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    usage_source: Literal["PROVIDER", "FALLBACK_ZERO", "UNAVAILABLE"] = "UNAVAILABLE"
+
+
+def _parse_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    return None
+
+
+def _parse_usage_payload(payload: Any) -> LLMTokenUsage:
+    """Extract provider token counts without fabricating numbers on missing or malformed usage."""
+    if not isinstance(payload, dict):
+        return LLMTokenUsage(
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_source="UNAVAILABLE",
+        )
+    raw_usage = payload.get("usage")
+    if not isinstance(raw_usage, dict):
+        return LLMTokenUsage(
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_source="UNAVAILABLE",
+        )
+
+    prompt_tokens = _parse_non_negative_int(raw_usage.get("prompt_tokens"))
+    completion_tokens = _parse_non_negative_int(raw_usage.get("completion_tokens"))
+    total_tokens = _parse_non_negative_int(raw_usage.get("total_tokens"))
+    if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+        total_tokens = prompt_tokens + completion_tokens
+
+    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return LLMTokenUsage(
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_source="UNAVAILABLE",
+        )
+
+    return LLMTokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        usage_source="PROVIDER",
+    )
+
+
+@dataclass(frozen=True)
 class LLMRetryPolicy:
     """Bounded exponential backoff, jitter, Retry-After, and total-deadline configuration."""
 
@@ -165,6 +224,12 @@ class NullLLMProvider(LLMProvider):
 
     provider_name = "deterministic_fallback"
     model_name = None
+    last_usage: LLMTokenUsage = LLMTokenUsage(
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+        usage_source="FALLBACK_ZERO",
+    )
 
     def generate_structured_plan(
         self,
@@ -237,6 +302,12 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._random = random_fn
+        self._usage_tls = threading.local()
+
+    @property
+    def last_usage(self) -> LLMTokenUsage | None:
+        """Return token usage captured from the most recent attempt on the current thread."""
+        return getattr(self._usage_tls, "last_usage", None)
 
     @property
     def service_key(self) -> str:
@@ -250,6 +321,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         duration_ms: float,
         error_code: str | None = None,
         retryable: bool = False,
+        usage: LLMTokenUsage | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         if self._telemetry_hook is None:
@@ -262,6 +334,10 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                     "error_code": error_code,
                     "retry_attempt": max(0, attempt - 1),
                     "duration_ms": round(max(0.0, duration_ms), 3),
+                    "prompt_tokens": usage.prompt_tokens if usage else None,
+                    "completion_tokens": usage.completion_tokens if usage else None,
+                    "total_tokens": usage.total_tokens if usage else None,
+                    "usage_source": usage.usage_source if usage else None,
                     "metadata": {
                         "provider": self.provider_name,
                         "model": self.model_name,
@@ -347,8 +423,16 @@ class OpenAICompatibleLLMProvider(LLMProvider):
 
         try:
             payload = response.json()
+            usage = _parse_usage_payload(payload)
+            self._usage_tls.last_usage = usage
             content = payload["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
+            self._usage_tls.last_usage = LLMTokenUsage(
+                prompt_tokens=None,
+                completion_tokens=None,
+                total_tokens=None,
+                usage_source="UNAVAILABLE",
+            )
             raise LLMMalformedOutputError(
                 "Unexpected LLM response envelope.",
                 error_code="LLM_MALFORMED_OUTPUT",
@@ -413,9 +497,11 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                 )
                 raise LLMCircuitOpenError(str(cb_exc)) from cb_exc
 
+        self._usage_tls.last_usage = None
         last_err: LLMProviderError | None = None
         for attempt in range(1, max_attempts + 1):
             attempt_start = self._clock()
+            self._usage_tls.last_usage = None
             effective_timeout = max(0.05, float(timeout_seconds))
             if deadline is not None:
                 remaining_for_call = deadline - (attempt_start - started)
@@ -435,6 +521,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                     status="SUCCEEDED",
                     attempt=attempt,
                     duration_ms=(self._clock() - started) * 1000.0,
+                    usage=self.last_usage,
                 )
                 return parsed
             except LLMProviderError as exc:
@@ -451,6 +538,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                     duration_ms=(self._clock() - attempt_start) * 1000.0,
                     error_code=exc.error_code,
                     retryable=exc.retryable,
+                    usage=self.last_usage,
                 )
                 if not exc.retryable or attempt >= max_attempts:
                     raise

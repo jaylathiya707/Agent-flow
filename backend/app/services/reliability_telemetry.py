@@ -69,6 +69,12 @@ def record_reliability_event(
     failure_category: FailureCategory | None = None,
     retry_attempt: int = 0,
     duration_ms: float = 0.0,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    total_tokens: int | None = None,
+    usage_source: str | None = None,
+    estimated_cost_usd: float | None = None,
+    pricing_version: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     correlation_id: str | None = None,
     commit: bool = False,
@@ -91,6 +97,18 @@ def record_reliability_event(
         failure_category=resolved_cat,
         retry_attempt=max(0, int(retry_attempt)),
         duration_ms=max(0.0, float(duration_ms)),
+        prompt_tokens=prompt_tokens if (prompt_tokens is not None and prompt_tokens >= 0) else None,
+        completion_tokens=(
+            completion_tokens if (completion_tokens is not None and completion_tokens >= 0) else None
+        ),
+        total_tokens=total_tokens if (total_tokens is not None and total_tokens >= 0) else None,
+        usage_source=sanitize_reliability_text(usage_source).upper()[:24] if usage_source else None,
+        estimated_cost_usd=(
+            round(max(0.0, float(estimated_cost_usd)), 8)
+            if estimated_cost_usd is not None
+            else None
+        ),
+        pricing_version=sanitize_reliability_text(pricing_version)[:48] if pricing_version else None,
         metadata_json=safe_meta if isinstance(safe_meta, dict) else {},
     )
     try:
@@ -165,6 +183,12 @@ def record_event_with_factory(
     failure_category: FailureCategory | None = None,
     retry_attempt: int = 0,
     duration_ms: float = 0.0,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    total_tokens: int | None = None,
+    usage_source: str | None = None,
+    estimated_cost_usd: float | None = None,
+    pricing_version: str | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> None:
     """Best-effort isolated telemetry writer used by background/retry hooks."""
@@ -183,6 +207,12 @@ def record_event_with_factory(
                 failure_category=failure_category,
                 retry_attempt=retry_attempt,
                 duration_ms=duration_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                usage_source=usage_source,
+                estimated_cost_usd=estimated_cost_usd,
+                pricing_version=pricing_version,
                 metadata=metadata,
                 commit=True,
             )

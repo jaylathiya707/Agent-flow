@@ -561,6 +561,7 @@ class CircuitBreakerService:
 
 def build_configured_llm_provider(settings: Settings):
     """Build LLM provider wired to persistent CircuitBreakerService & sanitized telemetry."""
+    from ai_engine.evaluation.cost_estimator import estimate_llm_cost
     from ai_engine.planner.llm_provider import LLMRetryPolicy, build_llm_provider
 
     cb = CircuitBreakerService(
@@ -569,6 +570,16 @@ def build_configured_llm_provider(settings: Settings):
     )
 
     def _telemetry_hook(ev: dict) -> None:
+        p_tok = ev.get("prompt_tokens")
+        c_tok = ev.get("completion_tokens")
+        u_src = ev.get("usage_source")
+        cost_est = estimate_llm_cost(
+            provider=settings.llm_provider,
+            model_name=settings.llm_model,
+            prompt_tokens=p_tok if isinstance(p_tok, int) else None,
+            completion_tokens=c_tok if isinstance(c_tok, int) else None,
+            usage_source=str(u_src) if u_src else None,
+        )
         record_event_with_factory(
             get_session_factory(),
             owner_id=None,
@@ -579,6 +590,12 @@ def build_configured_llm_provider(settings: Settings):
             failure_category=classify_failure_category(error_code=ev.get("error_code")),
             retry_attempt=int(ev.get("retry_attempt", 0)),
             duration_ms=float(ev.get("duration_ms", 0.0)),
+            prompt_tokens=p_tok if isinstance(p_tok, int) else None,
+            completion_tokens=c_tok if isinstance(c_tok, int) else None,
+            total_tokens=ev.get("total_tokens") if isinstance(ev.get("total_tokens"), int) else None,
+            usage_source=str(u_src) if u_src else None,
+            estimated_cost_usd=cost_est.estimated_cost_usd,
+            pricing_version=cost_est.pricing_version,
             metadata=ev.get("metadata") if isinstance(ev.get("metadata"), dict) else None,
         )
 
